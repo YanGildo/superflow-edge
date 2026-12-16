@@ -248,6 +248,68 @@ async function sendMedia(token2, chatId, media, extra = {}) {
   return sent;
 }
 
+// supabase/functions/telegram/i18n.ts
+var PT_LOC = { en: false, m: brl, t: (s) => s };
+var EN = {
+  "Ainda d\xE1 tempo! Liberei um desconto no <b>{vip}</b>:": "There's still time! I unlocked a discount on <b>{vip}</b>:",
+  "Ainda d\xE1 tempo! Liberei um desconto para voc\xEA:": "There's still time! I unlocked a discount for you:",
+  "Escolha seu plano:": "Choose your plan:",
+  "(Nenhum plano dispon\xEDvel no momento.)": "(No plans available right now.)",
+  "\u{1F441} Toque aqui para ver a pr\xE9via": "\u{1F441} Tap here to see a preview",
+  "\u21A9\uFE0F Voltar": "\u21A9\uFE0F Back",
+  "\u21A9\uFE0F Voltar ao combo": "\u21A9\uFE0F Back to the bundle",
+  "Qual pr\xE9via voc\xEA quer ver?": "Which preview do you want to see?",
+  "Pr\xE9via indispon\xEDvel.": "Preview unavailable.",
+  "\u{1F4B0} Finalizar": "\u{1F4B0} Checkout",
+  "\u27A1\uFE0F N\xE3o, quero s\xF3 o meu plano": "\u27A1\uFE0F No, just my plan",
+  "Antes de pagar: quer levar mais grupos com desconto? \u{1F447}": "Before you pay: want more groups at a discount? \u{1F447}",
+  "Monte seu combo \u{1F447}": "Build your bundle \u{1F447}",
+  "Escolha um plano primeiro.": "Choose a plan first.",
+  "Escolha um plano primeiro \u{1F447}": "Choose a plan first \u{1F447}",
+  "Marque pelo menos um item.": "Select at least one item.",
+  "\u2705 Sim, quero ({valor})": "\u2705 Yes, I want it ({valor})",
+  "N\xE3o, obrigado": "No, thanks",
+  "\u{1F381} <b>Oferta s\xF3 para quem acabou de entrar!</b>\n\nLeve tamb\xE9m:\n{produtos}\n\nDe <s>{de}</s> por apenas <b>{valor}</b>": "\u{1F381} <b>Offer only for new members!</b>\n\nAlso get:\n{produtos}\n\nFrom <s>{de}</s> for only <b>{valor}</b>",
+  "\u2705 Quero os {quantidade} por {valor}": "\u2705 I want all {quantidade} for {valor}",
+  "Antes de pagar: quer levar tamb\xE9m <b>{produto}</b> por mais {valor}?": "Before you pay: want to add <b>{produto}</b> for {valor} more?",
+  "Quer turbinar seu acesso? <b>{produto}</b> por apenas {valor}:": "Want to boost your access? <b>{produto}</b> for only {valor}:",
+  "Essa op\xE7\xE3o n\xE3o est\xE1 mais dispon\xEDvel.": "This option is no longer available.",
+  "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.": "This offer is no longer available.",
+  "Voc\xEA j\xE1 tem tudo deste pacote \u{1F642}": "You already have everything in this bundle \u{1F642}",
+  "Tudo bem!": "No problem!",
+  "\u2705 <b>Pagamento confirmado!</b> {plano}": "\u2705 <b>Payment confirmed!</b> {plano}",
+  "\u{1F447} Toque para entrar:": "\u{1F447} Tap to join:",
+  "\u26A0\uFE0F <i>Cada link de acesso \xE9 \xFAnico: depois que voc\xEA entrar, ele expira. Se perder o link ou o acesso, ser\xE1 preciso fazer uma nova compra.</i>": "\u26A0\uFE0F <i>Each access link is single-use: it expires once you join. If you lose the link or the access, you'll need to buy again.</i>",
+  "O suporte ainda n\xE3o foi configurado. Tente de novo mais tarde.": "Support isn't set up yet. Please try again later.",
+  "\u{1F4AC} Precisa de ajuda? Fale com o nosso suporte \u{1F447}": "\u{1F4AC} Need help? Talk to our support \u{1F447}",
+  "\u{1F4AC} Falar com o suporte": "\u{1F4AC} Contact support",
+  "\u{1F50E} Voc\xEA ainda n\xE3o tem nenhum acesso ativo.\n\nToque em /start para ver os planos.": "\u{1F50E} You don't have any active access yet.\n\nTap /start to see the plans.",
+  "\u{1F50E} <b>Seus acessos</b>": "\u{1F50E} <b>Your access</b>",
+  "vital\xEDcio": "lifetime",
+  "Acesso": "Access",
+  "Bom dia": "Good morning",
+  "Boa tarde": "Good afternoon",
+  "Boa noite": "Good evening"
+};
+var fmt = (cur) => (n) => {
+  try {
+    return new Intl.NumberFormat("en-US", { style: "currency", currency: cur }).format(Number(n));
+  } catch {
+    return `${cur} ${Number(n).toFixed(2)}`;
+  }
+};
+function loc(flow) {
+  const s = flow?.settings ?? {};
+  const en = s.lang === "en";
+  if (!en && !s.currency) return PT_LOC;
+  return { en, m: s.currency ? fmt(s.currency) : brl, t: en ? (x) => EN[x] ?? x : (x) => x };
+}
+function greeting(L) {
+  const h = Number((/* @__PURE__ */ new Date()).toLocaleString("en-US", { timeZone: "America/Sao_Paulo", hour: "numeric", hour12: false }));
+  return L.t(h < 12 ? "Bom dia" : h < 18 ? "Boa tarde" : "Boa noite");
+}
+var dateOf = (L, d) => new Date(d).toLocaleDateString(L.en ? "en-US" : "pt-BR", { timeZone: "America/Sao_Paulo" });
+
 // supabase/functions/telegram/commands.ts
 var DEFAULT_COMMANDS = [
   { command: "start", description: "\u{1F680} Iniciar", action: "start" },
@@ -275,18 +337,19 @@ var supportUrl = (flow) => {
 };
 async function sendSupport(token2, chatId, flow) {
   const url = supportUrl(flow);
-  if (!url) return await tg(token2, "sendMessage", { chat_id: chatId, text: "O suporte ainda n\xE3o foi configurado. Tente de novo mais tarde." });
-  await tg(token2, "sendMessage", { chat_id: chatId, text: "\u{1F4AC} Precisa de ajuda? Fale com o nosso suporte \u{1F447}", reply_markup: { inline_keyboard: [[{ text: "\u{1F4AC} Falar com o suporte", url }]] } });
+  const L = loc(flow);
+  if (!url) return await tg(token2, "sendMessage", { chat_id: chatId, text: L.t("O suporte ainda n\xE3o foi configurado. Tente de novo mais tarde.") });
+  await tg(token2, "sendMessage", { chat_id: chatId, text: L.t("\u{1F4AC} Precisa de ajuda? Fale com o nosso suporte \u{1F447}"), reply_markup: { inline_keyboard: [[{ text: L.t("\u{1F4AC} Falar com o suporte"), url }]] } });
 }
-var when = (d) => d ? new Date(d).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" }) : null;
-async function sendStatus(bot, token2, chatId, userId) {
+async function sendStatus(bot, token2, chatId, userId, flow) {
+  const L = loc(flow);
   const { data: lead } = await db.from("bot_leads").select("id").eq("bot_id", bot.id).eq("telegram_user_id", userId).maybeSingle();
   const { data: subs } = lead ? await db.from("subscriptions").select("ends_at,vip_groups(title),offers(name)").eq("lead_id", lead.id).eq("status", "ativa").order("ends_at", { ascending: false, nullsFirst: true }) : { data: [] };
   if (!subs?.length) {
-    return await tg(token2, "sendMessage", { chat_id: chatId, text: "\u{1F50E} Voc\xEA ainda n\xE3o tem nenhum acesso ativo.\n\nToque em /start para ver os planos." });
+    return await tg(token2, "sendMessage", { chat_id: chatId, text: L.t("\u{1F50E} Voc\xEA ainda n\xE3o tem nenhum acesso ativo.\n\nToque em /start para ver os planos.") });
   }
-  const lines = subs.map((s) => `\u2705 <b>${esc(s.vip_groups?.title ?? s.offers?.name ?? "Acesso")}</b> \u2014 ${s.ends_at ? `vale at\xE9 ${when(s.ends_at)}` : "vital\xEDcio"}`);
-  await tg(token2, "sendMessage", { chat_id: chatId, text: `\u{1F50E} <b>Seus acessos</b>
+  const lines = subs.map((s) => `\u2705 <b>${esc(s.vip_groups?.title ?? s.offers?.name ?? L.t("Acesso"))}</b> \u2014 ${s.ends_at ? `${L.en ? "valid until" : "vale at\xE9"} ${dateOf(L, s.ends_at)}` : L.t("vital\xEDcio")}`);
+  await tg(token2, "sendMessage", { chat_id: chatId, text: `${L.t("\u{1F50E} <b>Seus acessos</b>")}
 
 ${lines.join("\n")}`, parse_mode: "HTML" });
 }
@@ -297,7 +360,7 @@ async function onCommand(bot, token2, msg, flow) {
   if (cmd.action === "start") return "start";
   const chatId = msg.chat.id;
   if (cmd.action === "suporte") await sendSupport(token2, chatId, flow);
-  else if (cmd.action === "status") await sendStatus(bot, token2, chatId, msg.from?.id);
+  else if (cmd.action === "status") await sendStatus(bot, token2, chatId, msg.from?.id, flow);
   else await tg(token2, "sendMessage", { chat_id: chatId, text: cmd.text || cmd.description, parse_mode: "HTML" });
   return true;
 }
@@ -961,6 +1024,42 @@ async function attachOrigin(ws, leadId, param) {
   if (link) await db.from("bot_leads").update({ link_id: link.id }).eq("id", leadId).is("link_id", null);
 }
 
+// supabase/functions/telegram/alerts.ts
+async function alert(bot, what, detail = "") {
+  try {
+    const flow = await loadFlow(bot);
+    const gid = flow?.settings.alert_group_id;
+    if (!gid) return;
+    const { data: ok2 } = await db.rpc("rate_ok", { _key: `alert:${bot.id}:${what}:${detail.slice(0, 80)}`, _max: 1, _secs: 900 });
+    if (ok2 === false) return;
+    const { data: grp } = await db.from("vip_groups").select("chat_id").eq("id", gid).maybeSingle();
+    if (!grp) return;
+    const text = `\u26A0\uFE0F <b>Alerta \xB7 @${esc(bot.username ?? bot.name)}</b>
+${esc(what)}${detail ? `
+<code>${esc(detail.slice(0, 500))}</code>` : ""}`;
+    await tg(await botToken(bot), "sendMessage", { chat_id: grp.chat_id, text, parse_mode: "HTML" });
+  } catch (e) {
+    console.error("alerta", e.message);
+  }
+}
+
+// supabase/functions/telegram/card.ts
+var PENDING = "\u{1F4B3} <b>{plano}</b> \u2014 {valor}\n\nCard checkout is being set up and will be available very soon. Tap below to talk to our support and get access now \u{1F447}";
+var isCard = (flow) => flow?.settings.pay_method === "card";
+async function cardPayment(bot, flow, token2, chatId, leadId, o) {
+  const L = loc(flow);
+  const extras = o.extras ?? [];
+  const total = o.total != null ? o.total : o.amount + extras.reduce((s, x) => s + Number(x.price), 0);
+  const label = [o.offer.name, ...extras.map((x) => x.name)].join(" + ");
+  const text = fill(flow.settings.card?.pending_text || PENDING, { plano: esc(label), valor: L.m(total) });
+  const at = String(flow.settings.support ?? "").replace(/^@/, "");
+  const url = flow.settings.pix_help_url || (at ? `https://t.me/${at}` : "");
+  await tg(token2, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", ...url ? { reply_markup: { inline_keyboard: [[{ text: L.t("\u{1F4AC} Falar com o suporte"), url }]] } } : {} });
+  await logMessage(bot.workspace_id, leadId, "out", text, "cartao");
+  later(alert(bot, "Pagamento por cart\xE3o ainda n\xE3o ligado (escolher a gateway)", `${label} \xB7 ${L.m(total)}`));
+  return "";
+}
+
 // supabase/functions/telegram/pix.ts
 var DEFAULT_PIX = "\u{1F4B8} <b>{plano}</b> \u2014 {valor}\n\nCopie o c\xF3digo abaixo e pague no app do seu banco (PIX copia e cola):";
 var NAMES = ["Lucas", "Ana", "Pedro", "Julia", "Rafael", "Bruna", "Gabriel", "Camila", "Mateus", "Larissa", "Felipe", "Beatriz"];
@@ -1043,6 +1142,7 @@ var fakeCharge = (gateway, id) => ({
   charge: { externalId: `teste-${id}`, code: `00020126TESTE-SUPERFLOW-NAO-PAGUE-${id.replace(/-/g, "").slice(0, 16).toUpperCase()}6304TEST`, raw: { teste: true } }
 });
 async function createPix(bot, flow, token2, chatId, leadId, from, o) {
+  if (flow && isCard(flow)) return await cardPayment(bot, flow, token2, chatId, leadId, o);
   const extras = o.extras ?? [];
   const cents = flow?.settings.price_variation ? parseInt(leadId.replace(/-/g, "").slice(-6), 16) % 9 + 1 : 0;
   const { data: lead } = await db.from("bot_leads").select("is_test,test_real_pix").eq("id", leadId).maybeSingle();
@@ -1104,33 +1204,34 @@ async function createPix(bot, flow, token2, chatId, leadId, from, o) {
 // supabase/functions/telegram/combo.ts
 var fixedFor = (cfg, n) => (cfg.prices ?? []).find((p) => Number(p.qty) === n && Number(p.price) > 0);
 var comboPct = (cfg, n) => Math.min(90, Math.max(0, ...(cfg.tiers ?? []).filter((t) => n >= Number(t.min)).map((t) => Number(t.pct))));
-function comboPrice(cfg, sel) {
+function comboPrice(cfg, sel, L = PT_LOC) {
   const full = Math.round(sel.reduce((t, o) => t + Number(o.price), 0) * 100) / 100;
   if (cfg.price_mode === "fixed") {
     const f = fixedFor(cfg, sel.length);
     const total = f ? Math.min(full, Number(f.price)) : full;
-    return { total, full, label: f && total < full ? ` (de ${brl(full)})` : "" };
+    return { total, full, label: f && total < full ? ` (${L.en ? "was" : "de"} ${L.m(full)})` : "" };
   }
   const pct = comboPct(cfg, sel.length);
   return { total: discounted(full, pct), full, label: pct ? ` (-${pct}%)` : "" };
 }
-function comboRules(cfg) {
+function comboRules(cfg, L = PT_LOC) {
+  const items = (n) => n === 1 ? "item" : L.en ? "items" : "itens";
   if (cfg.price_mode === "fixed") {
-    return (cfg.prices ?? []).filter((p) => Number(p.price) > 0).sort((a, b) => a.qty - b.qty).map((p) => `${p.qty} ${p.qty === 1 ? "item" : "itens"}: <b>${brl(Number(p.price))}</b>`).join("\n");
+    return (cfg.prices ?? []).filter((p) => Number(p.price) > 0).sort((a, b) => a.qty - b.qty).map((p) => `${p.qty} ${items(p.qty)}: <b>${L.m(Number(p.price))}</b>`).join("\n");
   }
-  return (cfg.tiers ?? []).filter((t) => t.pct > 0).map((t) => `${t.min}+ itens: <b>-${t.pct}%</b>`).join("\n");
+  return (cfg.tiers ?? []).filter((t) => t.pct > 0).map((t) => `${t.min}+ ${items(2)}: <b>-${t.pct}%</b>`).join("\n");
 }
 function toggle(cfg, picked, id) {
   const ex = cfg.exclusive ?? [];
   return picked.includes(id) ? picked.filter((x) => x !== id) : [...picked.filter((x) => !(ex.includes(id) && ex.includes(x))), id];
 }
-function comboKeyboard(cfg, offers, picked, cb, ok2, paint2) {
+function comboKeyboard(cfg, offers, picked, cb, ok2, paint2, L = PT_LOC) {
   const custom = cfg.plan_buttons ?? {};
-  const rows = offers.map((o) => [paint2({ text: `${picked.includes(o.id) ? "\u2705" : "\u2B1C"} ${(custom[o.id]?.text || `${o.name} \xB7 {valor}`).replace(/\{valor\}/g, brl(Number(o.price)))}`.slice(0, 64), callback_data: cb(o.id) }, custom[o.id]?.color ?? null)]);
+  const rows = offers.map((o) => [paint2({ text: `${picked.includes(o.id) ? "\u2705" : "\u2B1C"} ${(custom[o.id]?.text || `${o.name} \xB7 {valor}`).replace(/\{valor\}/g, L.m(Number(o.price)))}`.slice(0, 64), callback_data: cb(o.id) }, custom[o.id]?.color ?? null)]);
   const sel = offers.filter((o) => picked.includes(o.id));
   if (sel.length) {
-    const p = comboPrice(cfg, sel);
-    rows.push([paint2({ text: `${cfg.finish_text || "\u{1F4B0} Finalizar"} \xB7 ${brl(p.total)}${p.label}`.slice(0, 64), callback_data: ok2 }, "success")]);
+    const p = comboPrice(cfg, sel, L);
+    rows.push([paint2({ text: `${cfg.finish_text || L.t("\u{1F4B0} Finalizar")} \xB7 ${L.m(p.total)}${p.label}`.slice(0, 64), callback_data: ok2 }, "success")]);
   }
   return rows;
 }
@@ -1141,9 +1242,9 @@ function bumpSel(base2, sel) {
   const extras = sel.filter((o) => o !== up);
   return { main: up ?? base2, extras, all: [up ?? base2, ...extras] };
 }
-function bumpPrice(cfg, base2, sel) {
+function bumpPrice(cfg, base2, sel, L = PT_LOC) {
   const b = bumpSel(base2, sel);
-  if (!cfg.extras_only) return { ...comboPrice(cfg, b.all), b };
+  if (!cfg.extras_only) return { ...comboPrice(cfg, b.all, L), b };
   const round = (n) => Math.round(n * 100) / 100;
   const main = Number(b.main.price);
   const fullEx = round(b.extras.reduce((t, o) => t + Number(o.price), 0));
@@ -1152,19 +1253,20 @@ function bumpPrice(cfg, base2, sel) {
     const f = fixedFor(cfg, b.extras.length);
     if (f && Number(f.price) < fullEx) {
       ex = Number(f.price);
-      label = ` (de ${brl(round(main + fullEx))})`;
+      label = ` (${L.en ? "was" : "de"} ${L.m(round(main + fullEx))})`;
     }
   } else {
     const pct = comboPct(cfg, b.all.length);
     if (pct && b.extras.length) {
       ex = discounted(fullEx, pct);
-      label = ` (-${pct}% nos novos)`;
+      label = L.en ? ` (-${pct}% on new ones)` : ` (-${pct}% nos novos)`;
     }
   }
   return { total: round(main + ex), full: round(main + fullEx), label, b };
 }
-var upgradeNote = (base2, offers) => {
+var upgradeNote = (base2, offers, L = PT_LOC) => {
   const up = offers.find((o) => isUpgrade(base2, o));
+  if (up && L.en) return `\u2B06\uFE0F <i>Upgrade: selecting <b>${up.name}</b> replaces your ${base2.name}. You only pay the difference, not both.</i>`;
   return up ? `\u2B06\uFE0F <i>Upgrade: marcando <b>${up.name}</b>, ele substitui o seu ${base2.name}. Voc\xEA paga s\xF3 a diferen\xE7a, n\xE3o os dois.</i>` : "";
 };
 
@@ -1196,18 +1298,18 @@ async function notOwned(leadId) {
   const tags = new Set((data ?? []).map((o) => o.tag?.trim().toLowerCase()).filter(Boolean));
   return (o) => !ids.has(o.id) && !(o.tag && tags.has(o.tag.trim().toLowerCase()));
 }
-async function packFor(cfg, all, leadId) {
+async function packFor(cfg, all, leadId, L = PT_LOC) {
   const keep = cfg.skip_owned === false ? () => true : await notOwned(leadId);
   const items = comboOffers(cfg, all).filter(keep);
-  const price = comboPrice(cfg, items);
+  const price = comboPrice(cfg, items, L);
   return { items, ...price };
 }
-var packVars = (items, total, full) => ({
+var packVars = (items, total, full, L = PT_LOC) => ({
   produtos: items.map((o) => `\u2022 <b>${esc(o.name)}</b>`).join("\n"),
   produto: items.map((o) => esc(o.name)).join(", "),
   quantidade: String(items.length),
-  valor: brl(total),
-  de: brl(full)
+  valor: L.m(total),
+  de: L.m(full)
 });
 
 // supabase/functions/telegram/focus.ts
@@ -1296,7 +1398,7 @@ async function sendGroups(c, d, groups, k) {
   await k.audios();
   if (!above) await k.textMsg();
 }
-var vars = (c) => ({ nome: esc(c.from.first_name ?? ""), "bot.nome": esc(c.bot.name), "bot.username": c.bot.username ?? "" });
+var vars = (c) => ({ ...loc(c.flow).en ? { saudacao: greeting(loc(c.flow)) } : {}, nome: esc(c.from.first_name ?? ""), "bot.nome": esc(c.bot.name), "bot.username": c.bot.username ?? "" });
 async function runMessage(c, n) {
   const d = n.data ?? {};
   if ((d.offer_ids ?? []).length) {
@@ -1323,10 +1425,11 @@ async function runDynamicDownsell(c, n) {
   const d = n.data ?? {};
   const { f, offer } = await focusOffer(c, await offersOf(c.bot, ["plano", "pack"]));
   if (!offer) return;
+  const L = loc(c.flow);
   const pct = Math.min(90, Math.max(0, Number(d.discount ?? 0)));
   const price = discounted(offer.price, pct);
-  const v = { ...vars(c), ...focusVars(f), produto: esc(offer.name), valor: brl(price), de: brl(offer.price) };
-  const text = fill(d.text || "Ainda d\xE1 tempo! Liberei um desconto no <b>{vip}</b>:", v);
+  const v = { ...vars(c), ...focusVars(f), produto: esc(offer.name), valor: L.m(price), de: L.m(offer.price) };
+  const text = fill(d.text || L.t("Ainda d\xE1 tempo! Liberei um desconto no <b>{vip}</b>:"), v);
   const btn = fill(d.buy_text || "{produto} \xB7 {valor}", v).replace(/<[^>]+>/g, "").slice(0, 64);
   await sendRich(c, d, text, [[paint({ text: btn, callback_data: `g:${n.id}:buy` }, colorOf(c.flow, "plans"))]]);
   await logMessage(c.bot.workspace_id, c.leadId, "out", text, "downsell");
@@ -1337,35 +1440,36 @@ async function runPlans(c, n) {
   const all = await offersOf(c.bot, ["plano", "pack"]);
   const offers = (d.offer_ids ?? []).map((id) => all.find((o) => o.id === id)).filter(Boolean);
   if (n.type !== "downsell" && offers.length) later(setFocus(c.leadId, c.flow.id, { node: n.id, offers: offers.map((o) => o.id), label: cleanLabel(d.vip_name || c.tap || d.label || offers[0].name) }));
+  const L = loc(c.flow);
   const pct = Math.min(90, Math.max(0, Number(d.discount ?? 0)));
-  const lines = offers.map((o) => `\u2022 <b>${esc(o.name)}</b> \u2014 ${pct ? `<s>${brl(o.price)}</s> ` : ""}${brl(discounted(o.price, pct))}`);
-  const head = fill(d.text || (n.type === "downsell" ? "Ainda d\xE1 tempo! Liberei um desconto para voc\xEA:" : "Escolha seu plano:"), vars(c));
+  const lines = offers.map((o) => `\u2022 <b>${esc(o.name)}</b> \u2014 ${pct ? `<s>${L.m(o.price)}</s> ` : ""}${L.m(discounted(o.price, pct))}`);
+  const head = fill(d.text || L.t(n.type === "downsell" ? "Ainda d\xE1 tempo! Liberei um desconto para voc\xEA:" : "Escolha seu plano:"), vars(c));
   const text = !offers.length ? `${head}
 
-(Nenhum plano dispon\xEDvel no momento.)` : d.list_plans === true ? `${head}
+${L.t("(Nenhum plano dispon\xEDvel no momento.)")}` : d.list_plans === true ? `${head}
 
 ${lines.join("\n")}` : head;
   const color = colorOf(c.flow, "plans");
   const custom = d.plan_buttons ?? {};
-  const kb = offers.map((o) => [paint({ text: (custom[o.id]?.text || `${o.name} \xB7 ${brl(discounted(o.price, pct))}`).slice(0, 64), callback_data: `g:${n.id}:${o.id}` }, custom[o.id]?.color ?? c.flow.settings.button_colors?.plan?.[o.id] ?? color)]);
+  const kb = offers.map((o) => [paint({ text: (custom[o.id]?.text || `${o.name} \xB7 ${L.m(discounted(o.price, pct))}`).slice(0, 64), callback_data: `g:${n.id}:${o.id}` }, custom[o.id]?.color ?? c.flow.settings.button_colors?.plan?.[o.id] ?? color)]);
   for (const b of (d.buttons ?? []).filter((x) => x.text)) kb.push([paint(b.url ? { text: b.text.slice(0, 64), url: b.url } : { text: b.text.slice(0, 64), callback_data: `g:${n.id}:${b.id}` }, b.color ?? color)]);
   await sendRich(c, d, text, kb);
   await logMessage(c.bot.workspace_id, c.leadId, "out", text, n.type);
 }
-var comboKb = (n, offers, picked) => withEyes(n, comboKeyboard(n.data ?? {}, offers, picked, (id) => `g:${n.id}:t:${id}`, `g:${n.id}:ok`, paint));
-function withEyes(n, rows) {
+var comboKb = (c, n, offers, picked) => withEyes(c, n, comboKeyboard(n.data ?? {}, offers, picked, (id) => `g:${n.id}:t:${id}`, `g:${n.id}:ok`, paint, loc(c.flow)));
+function withEyes(c, n, rows) {
   if (!n.data?.preview_eye) return rows;
-  return [...rows, [{ text: n.data?.preview_btn || "\u{1F441} Toque aqui para ver a pr\xE9via", callback_data: `g:${n.id}:pvm` }]];
+  return [...rows, [{ text: n.data?.preview_btn || loc(c.flow).t("\u{1F441} Toque aqui para ver a pr\xE9via"), callback_data: `g:${n.id}:pvm` }]];
 }
 var NUMS = ["1\uFE0F\u20E3", "2\uFE0F\u20E3", "3\uFE0F\u20E3", "4\uFE0F\u20E3", "5\uFE0F\u20E3", "6\uFE0F\u20E3", "7\uFE0F\u20E3", "8\uFE0F\u20E3", "9\uFE0F\u20E3", "\u{1F51F}"];
 async function eyeMenu(c, n) {
   const s = n.data?.as_bump ? await getState(c) : null;
   const items = (await comboItems(c, n.data ?? {})).filter((o) => o.id !== s?.offer).slice(0, 10);
-  const keys = [...items.map((o, i) => ({ text: NUMS[i], callback_data: `g:${n.id}:pv:${o.id}` })), { text: n.data?.preview_back || "\u21A9\uFE0F Voltar", callback_data: `g:${n.id}:pvx` }];
+  const keys = [...items.map((o, i) => ({ text: NUMS[i], callback_data: `g:${n.id}:pv:${o.id}` })), { text: n.data?.preview_back || loc(c.flow).t("\u21A9\uFE0F Voltar"), callback_data: `g:${n.id}:pvx` }];
   const rows = [];
   for (let i = 0; i < keys.length; i += 3) rows.push(keys.slice(i, i + 3));
   const list = items.map((o, i) => `${NUMS[i]} ${o.name}`).join("\n");
-  await tg(c.token, "sendMessage", { chat_id: c.chatId, text: `${n.data?.preview_ask || "Qual pr\xE9via voc\xEA quer ver?"}
+  await tg(c.token, "sendMessage", { chat_id: c.chatId, text: `${n.data?.preview_ask || loc(c.flow).t("Qual pr\xE9via voc\xEA quer ver?")}
 
 ${list}`, reply_markup: { inline_keyboard: rows } });
   return "";
@@ -1379,10 +1483,10 @@ async function onComboPreview(c, n, handle) {
   }
   const id = handle.slice(3);
   const tela = c.board.nodes.find((x) => x.type === "plans" && (x.data?.offer_ids ?? []).includes(id));
-  if (!tela) return "Pr\xE9via indispon\xEDvel.";
+  if (!tela) return loc(c.flow).t("Pr\xE9via indispon\xEDvel.");
   const d = tela.data ?? {};
   const text = fill(d.text || "", vars(c));
-  await sendRich(c, { ...d, protect: d.protect || n.data?.protect }, text, [[{ text: n.data?.preview_back || "\u21A9\uFE0F Voltar ao combo", callback_data: `g:${n.id}:pvx` }]]);
+  await sendRich(c, { ...d, protect: d.protect || n.data?.protect }, text, [[{ text: n.data?.preview_back || loc(c.flow).t("\u21A9\uFE0F Voltar ao combo"), callback_data: `g:${n.id}:pvx` }]]);
   return "";
 }
 async function comboItems(c, d) {
@@ -1395,15 +1499,16 @@ async function bumpBase(c) {
   const base2 = await offerById2(c, s.offer);
   return base2 ? { base: { ...base2, price: discounted(base2.price, s.pct ?? 0) }, s } : null;
 }
-function bumpKb(n, offers, picked, base2) {
+function bumpKb(c, n, offers, picked, base2) {
   const d = n.data ?? {};
+  const L = loc(c.flow);
   const custom = d.plan_buttons ?? {};
-  const label = (o) => isUpgrade(base2, o) ? `\u2B06\uFE0F Upgrade: ${o.name} \xB7 +${brl(Math.max(0, Number(o.price) - Number(base2.price)))}` : `${o.name} \xB7 ${brl(Number(o.price))}`;
-  const rows = offers.map((o) => [paint({ text: `${picked.includes(o.id) ? "\u2705" : "\u2B1C"} ${custom[o.id]?.text ? custom[o.id].text.replace(/\{valor\}/g, brl(Number(o.price))) : label(o)}`.slice(0, 64), callback_data: `g:${n.id}:t:${o.id}` }, custom[o.id]?.color ?? null)]);
+  const label = (o) => isUpgrade(base2, o) ? `\u2B06\uFE0F Upgrade: ${o.name} \xB7 +${L.m(Math.max(0, Number(o.price) - Number(base2.price)))}` : `${o.name} \xB7 ${L.m(Number(o.price))}`;
+  const rows = offers.map((o) => [paint({ text: `${picked.includes(o.id) ? "\u2705" : "\u2B1C"} ${custom[o.id]?.text ? custom[o.id].text.replace(/\{valor\}/g, L.m(Number(o.price))) : label(o)}`.slice(0, 64), callback_data: `g:${n.id}:t:${o.id}` }, custom[o.id]?.color ?? null)]);
   const sel = offers.filter((o) => picked.includes(o.id));
-  const p = bumpPrice(d, base2, sel);
-  rows.push([sel.length ? paint({ text: `${d.finish_text || "\u{1F4B0} Finalizar"} \xB7 ${brl(p.total)}${p.label}`.slice(0, 64), callback_data: `g:${n.id}:ok` }, "success") : paint({ text: `${d.skip_text || "\u27A1\uFE0F N\xE3o, quero s\xF3 o meu plano"} \xB7 ${brl(base2.price)}`.slice(0, 64), callback_data: `g:${n.id}:ok` }, null)]);
-  return withEyes(n, rows);
+  const p = bumpPrice(d, base2, sel, L);
+  rows.push([sel.length ? paint({ text: `${d.finish_text || L.t("\u{1F4B0} Finalizar")} \xB7 ${L.m(p.total)}${p.label}`.slice(0, 64), callback_data: `g:${n.id}:ok` }, "success") : paint({ text: `${d.skip_text || L.t("\u27A1\uFE0F N\xE3o, quero s\xF3 o meu plano")} \xB7 ${L.m(base2.price)}`.slice(0, 64), callback_data: `g:${n.id}:ok` }, null)]);
+  return withEyes(c, n, rows);
 }
 async function runCombo(c, n) {
   const d = n.data ?? {};
@@ -1415,17 +1520,18 @@ async function runCombo(c, n) {
     return await follow(c, n.id, "ok");
   }
   await setState(c, { ...bb?.s ?? await getState(c), combo: [] });
-  const rules = [comboRules(d), bb ? upgradeNote(bb.base, offers) : ""].filter(Boolean).join("\n\n");
-  const v = { ...vars(c), produto: esc(bb?.base.name ?? ""), valor: brl(bb?.base.price ?? 0) };
-  const text = `${fill(d.text || (bb ? "Antes de pagar: quer levar mais grupos com desconto? \u{1F447}" : "Monte seu combo \u{1F447}"), v)}${rules ? `
+  const L = loc(c.flow);
+  const rules = [comboRules(d, L), bb ? upgradeNote(bb.base, offers, L) : ""].filter(Boolean).join("\n\n");
+  const v = { ...vars(c), produto: esc(bb?.base.name ?? ""), valor: L.m(bb?.base.price ?? 0) };
+  const text = `${fill(d.text || L.t(bb ? "Antes de pagar: quer levar mais grupos com desconto? \u{1F447}" : "Monte seu combo \u{1F447}"), v)}${rules ? `
 
 ${rules}` : ""}`;
-  await sendRich(c, d, text, bb ? bumpKb(n, offers, [], bb.base) : comboKb(n, offers, []));
+  await sendRich(c, d, text, bb ? bumpKb(c, n, offers, [], bb.base) : comboKb(c, n, offers, []));
   await logMessage(c.bot.workspace_id, c.leadId, "out", text, bb ? "bump" : "combo");
 }
 async function finishBump(c, n, offers, bb) {
   const sel = offers.filter((o) => (bb.s.combo ?? []).includes(o.id));
-  const { total, b } = bumpPrice(n.data ?? {}, bb.base, sel);
+  const { total, b } = bumpPrice(n.data ?? {}, bb.base, sel, loc(c.flow));
   const up = b.main.id !== bb.base.id ? { offer: b.main.id, pct: 0 } : {};
   await setState(c, { ...bb.s, ...up, extras: b.extras.map((o) => o.id), ...sel.length ? { total } : {}, combo: [] });
   if (targets(c, n.id, "ok").length) await follow(c, n.id, "ok");
@@ -1436,7 +1542,7 @@ async function onCombo(c, n, handle) {
   if (handle.startsWith("pv")) return await onComboPreview(c, n, handle);
   const d = n.data ?? {};
   const bb = d.as_bump ? await bumpBase(c) : null;
-  if (d.as_bump && !bb) return "Escolha um plano primeiro.";
+  if (d.as_bump && !bb) return loc(c.flow).t("Escolha um plano primeiro.");
   const s = bb?.s ?? await getState(c);
   const offers = (await comboItems(c, d)).filter((o) => o.id !== bb?.base.id);
   if (handle.startsWith("t:")) {
@@ -1448,15 +1554,15 @@ async function onCombo(c, n, handle) {
     };
     if (picked.includes(id) && isUp(id)) picked = picked.filter((x) => x === id || !isUp(x));
     await setState(c, { ...s, combo: picked });
-    const kb = bb ? bumpKb(n, offers, picked, bb.base) : comboKb(n, offers, picked);
+    const kb = bb ? bumpKb(c, n, offers, picked, bb.base) : comboKb(c, n, offers, picked);
     if (c.messageId) await tg(c.token, "editMessageReplyMarkup", { chat_id: c.chatId, message_id: c.messageId, reply_markup: { inline_keyboard: kb } }).catch(() => {
     });
     return "";
   }
   if (bb) return await finishBump(c, n, offers, bb);
   const sel = offers.filter((o) => (s.combo ?? []).includes(o.id));
-  if (!sel.length) return "Marque pelo menos um item.";
-  const { total } = comboPrice(d, sel);
+  if (!sel.length) return loc(c.flow).t("Marque pelo menos um item.");
+  const { total } = comboPrice(d, sel, loc(c.flow));
   await setState(c, { offer: sel[0].id, extras: sel.slice(1).map((o) => o.id), pct: 0, total, stage: d.as_upsell ? "upsell" : "inicial", combo: [] });
   if (targets(c, n.id, "ok").length) await follow(c, n.id, "ok");
   else await runPix(c, { id: n.id, type: "pix", data: {} });
@@ -1465,30 +1571,32 @@ async function onCombo(c, n, handle) {
 async function runYesNo(c, n, offer, fallback) {
   const d = n.data ?? {};
   if (!offer) return;
+  const L = loc(c.flow);
   const price = discounted(offer.price, Number(d.discount ?? 0));
-  const text = fill(d.text || fallback, { ...vars(c), produto: esc(offer.name), valor: brl(price) });
+  const text = fill(d.text || L.t(fallback), { ...vars(c), produto: esc(offer.name), valor: L.m(price) });
   await sendRich(c, d, text, [
-    [paint({ text: (d.yes_text || `\u2705 Sim, quero (${brl(price)})`).slice(0, 64), callback_data: `g:${n.id}:yes` }, colorOf(c.flow, "accept"))],
-    [paint({ text: (d.no_text || "N\xE3o, obrigado").slice(0, 64), callback_data: `g:${n.id}:no` }, colorOf(c.flow, "decline"))]
+    [paint({ text: (d.yes_text || L.t("\u2705 Sim, quero ({valor})").replace("{valor}", L.m(price))).slice(0, 64), callback_data: `g:${n.id}:yes` }, colorOf(c.flow, "accept"))],
+    [paint({ text: (d.no_text || L.t("N\xE3o, obrigado")).slice(0, 64), callback_data: `g:${n.id}:no` }, colorOf(c.flow, "decline"))]
   ]);
   await logMessage(c.bot.workspace_id, c.leadId, "out", text, n.type);
 }
 async function runUpsellPack(c, n) {
   const d = n.data ?? {};
-  const { items, total, full } = await packFor(d, await offersOf(c.bot, ["plano", "pack", "upsell"]), c.leadId);
+  const L = loc(c.flow);
+  const { items, total, full } = await packFor(d, await offersOf(c.bot, ["plano", "pack", "upsell"]), c.leadId, L);
   if (!items.length) return await follow(c, n.id, "no");
-  const v = { ...vars(c), ...packVars(items, total, full) };
-  const text = fill(d.text || "\u{1F381} <b>Oferta s\xF3 para quem acabou de entrar!</b>\n\nLeve tamb\xE9m:\n{produtos}\n\nDe <s>{de}</s> por apenas <b>{valor}</b>", v);
+  const v = { ...vars(c), ...packVars(items, total, full, L) };
+  const text = fill(d.text || L.t("\u{1F381} <b>Oferta s\xF3 para quem acabou de entrar!</b>\n\nLeve tamb\xE9m:\n{produtos}\n\nDe <s>{de}</s> por apenas <b>{valor}</b>"), v);
   await sendRich(c, d, text, [
-    [paint({ text: fill(d.yes_text || "\u2705 Quero os {quantidade} por {valor}", v).slice(0, 64), callback_data: `g:${n.id}:yes` }, colorOf(c.flow, "accept"))],
-    [paint({ text: (d.no_text || "N\xE3o, obrigado").slice(0, 64), callback_data: `g:${n.id}:no` }, colorOf(c.flow, "decline"))]
+    [paint({ text: fill(d.yes_text || L.t("\u2705 Quero os {quantidade} por {valor}"), v).slice(0, 64), callback_data: `g:${n.id}:yes` }, colorOf(c.flow, "accept"))],
+    [paint({ text: (d.no_text || L.t("N\xE3o, obrigado")).slice(0, 64), callback_data: `g:${n.id}:no` }, colorOf(c.flow, "decline"))]
   ]);
   await logMessage(c.bot.workspace_id, c.leadId, "out", text, "upsell");
 }
 async function acceptUpsell(c, n) {
   const d = n.data ?? {};
   if (!d.offer_ids?.length) return await setState(c, { offer: d.offer_id, pct: Number(d.discount ?? 0), extras: [], stage: "upsell" }).then(() => true);
-  const { items, total } = await packFor(d, await offersOf(c.bot, ["plano", "pack", "upsell"]), c.leadId);
+  const { items, total } = await packFor(d, await offersOf(c.bot, ["plano", "pack", "upsell"]), c.leadId, loc(c.flow));
   if (!items.length) return false;
   await setState(c, { offer: items[0].id, extras: items.slice(1).map((o) => o.id), pct: 0, total, stage: "upsell" });
   return true;
@@ -1501,7 +1609,7 @@ async function runPix(c, n) {
   const s = await getState(c);
   const offer = await offerById2(c, s.offer);
   if (!offer) {
-    await tg(c.token, "sendMessage", { chat_id: c.chatId, text: "Escolha um plano primeiro \u{1F447}" }).catch(() => {
+    await tg(c.token, "sendMessage", { chat_id: c.chatId, text: loc(c.flow).t("Escolha um plano primeiro \u{1F447}") }).catch(() => {
     });
     return;
   }
@@ -1566,7 +1674,7 @@ async function startBoard(c) {
 }
 async function onBoardClick(c, id, handle) {
   const n = nodeOf(c, id);
-  if (!n) return "Essa op\xE7\xE3o n\xE3o est\xE1 mais dispon\xEDvel.";
+  if (!n) return loc(c.flow).t("Essa op\xE7\xE3o n\xE3o est\xE1 mais dispon\xEDvel.");
   await mark(c, n.id, "toque", handle);
   const has = (h) => targets(c, n.id, h).length > 0;
   if (n.type === "combo") return await onCombo(c, n, handle);
@@ -1596,20 +1704,20 @@ async function onBoardClick(c, id, handle) {
   }
   if (n.type === "upsell") {
     if (handle === "yes") {
-      if (!await acceptUpsell(c, n)) return "Voc\xEA j\xE1 tem tudo deste pacote \u{1F642}";
+      if (!await acceptUpsell(c, n)) return loc(c.flow).t("Voc\xEA j\xE1 tem tudo deste pacote \u{1F642}");
       if (has("yes")) await follow(c, n.id, "yes");
       else await runPix(c, { id: n.id, type: "pix", data: {} });
       return "";
     }
     await follow(c, n.id, "no");
-    return "Tudo bem!";
+    return loc(c.flow).t("Tudo bem!");
   }
   await follow(c, n.id, handle);
   return "";
 }
 async function onDynamicBuy(c, n, linked) {
   const { offer } = await focusOffer(c, await offersOf(c.bot, ["plano", "pack"]));
-  if (!offer) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
+  if (!offer) return loc(c.flow).t("Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.");
   await setState(c, { offer: offer.id, pct: Number(n.data?.discount ?? 0), extras: [], stage: "downsell" });
   await db.from("bot_events").insert({ workspace_id: c.bot.workspace_id, bot_id: c.bot.id, lead_id: c.leadId, type: "clique", offer_id: offer.id, meta: { etapa: "downsell", quadro: n.id } }).then(() => void 0, () => void 0);
   if (linked) await follow(c, n.id, "buy");
@@ -2371,25 +2479,6 @@ async function cxDeliver(p, token2, chatId) {
   return true;
 }
 
-// supabase/functions/telegram/alerts.ts
-async function alert(bot, what, detail = "") {
-  try {
-    const flow = await loadFlow(bot);
-    const gid = flow?.settings.alert_group_id;
-    if (!gid) return;
-    const { data: ok2 } = await db.rpc("rate_ok", { _key: `alert:${bot.id}:${what}:${detail.slice(0, 80)}`, _max: 1, _secs: 900 });
-    if (ok2 === false) return;
-    const { data: grp } = await db.from("vip_groups").select("chat_id").eq("id", gid).maybeSingle();
-    if (!grp) return;
-    const text = `\u26A0\uFE0F <b>Alerta \xB7 @${esc(bot.username ?? bot.name)}</b>
-${esc(what)}${detail ? `
-<code>${esc(detail.slice(0, 500))}</code>` : ""}`;
-    await tg(await botToken(bot), "sendMessage", { chat_id: grp.chat_id, text, parse_mode: "HTML" });
-  } catch (e) {
-    console.error("alerta", e.message);
-  }
-}
-
 // supabase/functions/telegram/notify.ts
 var CATEGORIA = { inicial: "Plano Normal", downsell: "Plano Downsell", upsell: "Upsell", pack: "Pack avulso", renovacao: "Renova\xE7\xE3o", remarketing: "Remarketing", cobranca_teste: "\u{1F9EA} Cobran\xE7a de teste" };
 var DURACAO = (d) => d == null ? "Vital\xEDcio" : d === 30 ? "Mensal" : d === 365 ? "Anual" : d === 7 ? "Semanal" : `${d} dias`;
@@ -2496,6 +2585,7 @@ async function testLinks(p) {
 }
 async function sendInvites(token2, p, g, flow) {
   if (!g.chat_id) return;
+  const L = loc(flow);
   const buttons = [];
   const failed = [];
   for (const grp of g.groups) {
@@ -2506,7 +2596,7 @@ async function sendInvites(token2, p, g, flow) {
         name: `Pedido ${p.id.slice(0, 8)}`
       });
       await db.from("subscriptions").update({ invite_link: link.invite_link }).eq("id", grp.subscription_id);
-      buttons.push([{ text: `Entrar: ${grp.title}`, url: link.invite_link }]);
+      buttons.push([{ text: `${L.en ? "Join" : "Entrar"}: ${grp.title}`, url: link.invite_link }]);
     } catch (e) {
       failed.push(grp.title);
       await db.from("vip_groups").update({ bot_is_admin: false, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("chat_id", grp.chat_id).eq("bot_id", p.bot_id);
@@ -2516,15 +2606,15 @@ async function sendInvites(token2, p, g, flow) {
   const fake = p.is_test ? await testLinks(p).catch(() => []) : [];
   buttons.push(...fake);
   const until = g.ends_at ? `
-Acesso v\xE1lido at\xE9 ${new Date(g.ends_at).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" })}.` : "";
+${L.en ? "Access valid until" : "Acesso v\xE1lido at\xE9"} ${dateOf(L, g.ends_at)}.` : "";
   const { data: lead } = await db.from("bot_leads").select("first_name").eq("id", p.lead_id).maybeSingle();
-  const head = fill(flow?.settings.paid_text || "\u2705 <b>Pagamento confirmado!</b> {plano}", { plano: esc(g.offer ?? ""), valor: brl(p.amount), nome: esc(lead?.first_name ?? "") });
+  const head = fill(flow?.settings.paid_text || L.t("\u2705 <b>Pagamento confirmado!</b> {plano}"), { ...L.en ? { saudacao: greeting(L) } : {}, plano: esc(g.offer ?? ""), valor: L.m(p.amount), nome: esc(lead?.first_name ?? "") });
   const lines = [
     `${head}${until}`,
-    buttons.length ? "\u{1F447} Toque para entrar:" : "",
-    buttons.length ? "\u26A0\uFE0F <i>Cada link de acesso \xE9 \xFAnico: depois que voc\xEA entrar, ele expira. Se perder o link ou o acesso, ser\xE1 preciso fazer uma nova compra.</i>" : "",
+    buttons.length ? L.t("\u{1F447} Toque para entrar:") : "",
+    buttons.length ? L.t("\u26A0\uFE0F <i>Cada link de acesso \xE9 \xFAnico: depois que voc\xEA entrar, ele expira. Se perder o link ou o acesso, ser\xE1 preciso fazer uma nova compra.</i>") : "",
     fake.length ? "\u{1F9EA} Modo teste: os planos sem grupo ligado ganharam um link de mentira (n\xE3o abre nada)." : "",
-    failed.length ? `\u26A0\uFE0F N\xE3o consegui gerar o convite de: ${esc(failed.join(", "))}. A equipe j\xE1 foi avisada e vai te mandar o acesso.` : ""
+    failed.length ? L.en ? `\u26A0\uFE0F I couldn't create the invite for: ${esc(failed.join(", "))}. The team has been notified and will send you access.` : `\u26A0\uFE0F N\xE3o consegui gerar o convite de: ${esc(failed.join(", "))}. A equipe j\xE1 foi avisada e vai te mandar o acesso.` : ""
   ].filter(Boolean);
   await tg(token2, "sendMessage", {
     chat_id: g.chat_id,
