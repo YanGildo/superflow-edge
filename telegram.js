@@ -2507,6 +2507,64 @@ async function cxDeliver(p, token2, chatId) {
   return true;
 }
 
+// supabase/functions/telegram/promo.ts
+var ENDED = "Essa promo\xE7\xE3o j\xE1 acabou.";
+var comboOf = (c) => {
+  const k = c.message?.combo;
+  return k?.offer_ids?.length && Number(k.price) >= 1 ? k : null;
+};
+var promoOver = (k, now = Date.now()) => !!k.until && !(new Date(k.until).getTime() > now);
+function parsePromo(param) {
+  const m = /^promo_([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/i.exec(param ?? "");
+  return m ? m.slice(1).join("-") : null;
+}
+async function sendPromo(token2, chatId, c, k, firstName) {
+  const text = fill(c.message?.text || "\u{1F525} Oferta especial para voc\xEA, {nome}!", { nome: esc(firstName) });
+  const media = (c.message?.media ?? []).filter((m) => m?.url);
+  const label = (k.button || "\u{1F525} Quero tudo por {valor}").replace(/\{valor\}/g, brl(Number(k.price))).slice(0, 64);
+  const extra = { parse_mode: "HTML", reply_markup: { inline_keyboard: [[paint({ text: label, callback_data: `rmk:${c.id}:c` }, "success")]] } };
+  if (media.length === 1 && media[0].type !== "audio" && text.length <= 1024) {
+    await sendMedia(token2, chatId, media, { ...extra, caption: text });
+    return text;
+  }
+  if (media.length) await sendMedia(token2, chatId, media);
+  await tg(token2, "sendMessage", { chat_id: chatId, text, ...extra });
+  return text;
+}
+async function campaign(bot, id) {
+  const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message").eq("id", id).eq("bot_id", bot.id).maybeSingle();
+  return data;
+}
+async function promoStart(bot, token2, chatId, param, firstName) {
+  const id = parsePromo(param);
+  const c = id ? await campaign(bot, id) : null;
+  const k = c ? comboOf(c) : null;
+  if (!c || !k) return null;
+  if (promoOver(k)) {
+    await tg(token2, "sendMessage", { chat_id: chatId, text: `\u23F0 ${ENDED} Veja o que est\xE1 dispon\xEDvel agora:` });
+    return null;
+  }
+  return await sendPromo(token2, chatId, c, k, firstName);
+}
+async function promoOffers(bot, k) {
+  const { data } = await db.from("offers").select("id,name,description,price,access_days,gateway_id,business_id,role,delivery,tag").eq("workspace_id", bot.workspace_id).eq("active", true).in("id", k.offer_ids);
+  const list = k.offer_ids.map((id) => (data ?? []).find((o) => o.id === id));
+  return list.every(Boolean) ? list : null;
+}
+async function buyPromo(bot, flow, token2, chatId, leadId, from, campaignId) {
+  const c = await campaign(bot, campaignId);
+  const k = c ? comboOf(c) : null;
+  if (!k) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
+  if (promoOver(k)) {
+    await tg(token2, "sendMessage", { chat_id: chatId, text: `\u23F0 ${ENDED} Toque em /start para ver as ofertas de agora.` });
+    return ENDED;
+  }
+  const offers = await promoOffers(bot, k);
+  if (!offers) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
+  const [offer, ...extras] = offers;
+  return await createPix(bot, flow, token2, chatId, leadId, from, { offer, extras, amount: Number(k.price), total: Number(k.price), kind: "remarketing", campaignId });
+}
+
 // supabase/functions/telegram/notify.ts
 var CATEGORIA = { inicial: "Plano Normal", downsell: "Plano Downsell", upsell: "Upsell", pack: "Pack avulso", renovacao: "Renova\xE7\xE3o", remarketing: "Remarketing", cobranca_teste: "\u{1F9EA} Cobran\xE7a de teste" };
 var DURACAO = (d) => d == null ? "Vital\xEDcio" : d === 30 ? "Mensal" : d === 365 ? "Anual" : d === 7 ? "Semanal" : `${d} dias`;
@@ -2836,9 +2894,11 @@ async function onStart(bot, token2, msg) {
   }
   const board = boardOf(flow);
   ensureCommands(bot, token2, flow);
+  const promo = await promoStart(bot, token2, msg.chat.id, param, msg.from?.first_name ?? "");
   let sent = "";
   const ids = [];
-  if (board && flow) {
+  if (promo !== null) sent = promo;
+  else if (board && flow) {
     await startBoard({ bot, flow, board, token: token2, chatId: msg.chat.id, leadId: lead.id, from: msg.from ?? {} });
   } else {
     const raw = flow?.settings.welcome_text || bot.welcome_text || DEFAULT_WELCOME;
@@ -2857,8 +2917,9 @@ async function onStart(bot, token2, msg) {
     await attachOrigin(bot.workspace_id, lead.id, param).catch((e) => console.error("origem", e.message));
     if (lead.isNew) await track("start", { bot, leadId: lead.id });
     await db.from("bot_events").insert({ workspace_id: bot.workspace_id, bot_id: bot.id, lead_id: lead.id, type: "start", meta: { ...param ? { start: param } : {}, ms } });
-    if (board) return;
+    if (board && promo === null) return;
     await logMessage(bot.workspace_id, lead.id, "out", sent);
+    if (promo !== null) return;
     const hours = Math.min(47.9, Math.max(0, Number(flow?.settings.welcome_delete_hours ?? 0)));
     if (hours > 0 && ids.length) {
       await db.from("tg_scheduled_deletes").insert({ bot_id: bot.id, chat_id: msg.chat.id, message_ids: ids, due_at: new Date(Date.now() + hours * 36e5).toISOString() });
@@ -3069,6 +3130,7 @@ async function route(c, kind2, a, b, d = "") {
     await sendPlans(c.bot, c.flow, c.token, c.chatId, fill(c.flow?.settings.welcome_split_text || "\u{1F447} Escolha seu plano:", {}), { extra: await welcomeExtras(c.bot, c.flow) });
     return "";
   }
+  if (kind2 === "rmk" && a && b === "c") return await buyPromo(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from ?? {}, a);
   if (kind2 === "rmk" && a) return await onRemarketing(c, a, Number(b));
   if (kind2 === "check" && a) return await onCheck(c, a);
   if (kind2 === "cx" && a && b) return await cxPay(c, a, b);
@@ -3282,6 +3344,8 @@ async function startDue() {
 }
 async function sendOne(c, ctx, lead) {
   const m = c.message ?? {};
+  const combo = comboOf(c);
+  if (combo) return await sendPromo(ctx.token, lead.chat_id, c, combo, lead.first_name ?? "");
   if (m.media?.length) await sendMedia(ctx.token, lead.chat_id, m.media);
   const text = fill(m.text || "Oi {nome}! Tenho uma condi\xE7\xE3o especial para voc\xEA:", { nome: esc(lead.first_name ?? "") });
   if (m.show_plans !== false) {
@@ -3319,6 +3383,10 @@ async function closeOrCount(id) {
 async function runCampaigns() {
   await startDue();
   const { data: camps } = await db.from("remarketing_campaigns").select("*").eq("status", "enviando").order("started_at").limit(10);
+  const over = (c) => {
+    const k = comboOf(c);
+    return !!k && promoOver(k);
+  };
   const until = Date.now() + 45e3;
   let budget = BATCH, sent = 0;
   for (const c of camps ?? []) {
@@ -3330,7 +3398,7 @@ async function runCampaigns() {
       continue;
     }
     const ctx = { bot, token: token2, flow: await loadFlow(bot) };
-    while (budget > 0 && Date.now() < until) {
+    while (budget > 0 && Date.now() < until && !over(c)) {
       const { data: ids, error } = await db.rpc("tg_campaign_claim", { _campaign: c.id, _n: Math.min(CLAIM, budget) });
       if (error) {
         console.error("remarketing", error.message);
@@ -3344,6 +3412,7 @@ async function runCampaigns() {
       }
     }
     await closeOrCount(c.id);
+    if (over(c)) await db.from("remarketing_campaigns").update({ status: "concluido", finished_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", c.id).eq("status", "enviando");
   }
   return sent;
 }
