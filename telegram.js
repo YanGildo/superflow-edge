@@ -1161,7 +1161,7 @@ var fakeCharge = (gateway, id) => ({
 async function createPix(bot, flow, token2, chatId, leadId, from, o) {
   if (flow && isCard(flow)) return await cardPayment(bot, flow, token2, chatId, leadId, o);
   const extras = o.extras ?? [];
-  const cents = flow?.settings.price_variation ? parseInt(leadId.replace(/-/g, "").slice(-6), 16) % 9 + 1 : 0;
+  const cents = flow?.settings.price_variation && !o.exact ? parseInt(leadId.replace(/-/g, "").slice(-6), 16) % 9 + 1 : 0;
   const { data: lead } = await db.from("bot_leads").select("is_test,test_real_pix").eq("id", leadId).maybeSingle();
   const realOne = !!lead?.is_test && !!lead?.test_real_pix;
   const base2 = o.total != null ? o.total : o.amount + extras.reduce((s, x) => s + Number(x.price), 0);
@@ -2518,11 +2518,9 @@ function parsePromo(param) {
   const m = /^promo_([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/i.exec(param ?? "");
   return m ? m.slice(1).join("-") : null;
 }
-async function sendPromo(token2, chatId, c, k, firstName) {
-  const text = fill(c.message?.text || "\u{1F525} Oferta especial para voc\xEA, {nome}!", { nome: esc(firstName) });
-  const media = (c.message?.media ?? []).filter((m) => m?.url);
-  const label = (k.button || "\u{1F525} Quero tudo por {valor}").replace(/\{valor\}/g, brl(Number(k.price))).slice(0, 64);
-  const extra = { parse_mode: "HTML", reply_markup: { inline_keyboard: [[paint({ text: label, callback_data: `rmk:${c.id}:c` }, "success")]] } };
+async function sendCard(token2, chatId, medias, text, button, data) {
+  const media = (medias ?? []).filter((m) => m?.url);
+  const extra = { parse_mode: "HTML", reply_markup: { inline_keyboard: [[paint({ text: button.slice(0, 64), callback_data: data }, "success")]] } };
   if (media.length === 1 && media[0].type !== "audio" && text.length <= 1024) {
     await sendMedia(token2, chatId, media, { ...extra, caption: text });
     return text;
@@ -2530,6 +2528,11 @@ async function sendPromo(token2, chatId, c, k, firstName) {
   if (media.length) await sendMedia(token2, chatId, media);
   await tg(token2, "sendMessage", { chat_id: chatId, text, ...extra });
   return text;
+}
+async function sendPromo(token2, chatId, c, k, firstName) {
+  const text = fill(c.message?.text || "\u{1F525} Oferta especial para voc\xEA, {nome}!", { nome: esc(firstName) });
+  const button = (k.button || "\u{1F525} Quero tudo por {valor}").replace(/\{valor\}/g, brl(Number(k.price)));
+  return await sendCard(token2, chatId, c.message?.media, text, button, `rmk:${c.id}:c`);
 }
 async function campaign(bot, id) {
   const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message").eq("id", id).eq("bot_id", bot.id).maybeSingle();
@@ -2563,6 +2566,34 @@ async function buyPromo(bot, flow, token2, chatId, leadId, from, campaignId) {
   if (!offers) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
   const [offer, ...extras] = offers;
   return await createPix(bot, flow, token2, chatId, leadId, from, { offer, extras, amount: Number(k.price), total: Number(k.price), kind: "remarketing", campaignId });
+}
+
+// supabase/functions/telegram/lastpix.ts
+async function lastPix(bot, leadId) {
+  const { data: p } = await db.from("payments").select("offer_id,extra_offer_ids,amount,created_at").eq("bot_id", bot.id).eq("lead_id", leadId).in("status", ["gerado", "expirado"]).not("kind", "in", "(cobranca_teste,conexoes)").order("created_at", { ascending: false }).limit(1).maybeSingle();
+  if (!p?.offer_id) return null;
+  const ids = [p.offer_id, ...p.extra_offer_ids ?? []];
+  const { data } = await db.from("offers").select("id,name,description,price,access_days,gateway_id,business_id,role,delivery,tag").eq("workspace_id", bot.workspace_id).eq("active", true).in("id", ids);
+  const offers = ids.map((id) => (data ?? []).find((o) => o.id === id));
+  if (!offers.every(Boolean)) return null;
+  const { data: paid } = await db.from("payments").select("id").eq("lead_id", leadId).in("status", ["pago", "teste"]).gte("paid_at", p.created_at).limit(1).maybeSingle();
+  return { offers, amount: Number(p.amount), paid: !!paid };
+}
+var nameOf2 = (l) => l.offers.length > 2 ? `Combo com ${l.offers.length} grupos VIP` : l.offers.map((o) => o.name).join(" + ");
+async function sendLastPix(bot, token2, lead, c) {
+  const last = await lastPix(bot, lead.id);
+  if (!last || last.paid) throw new Error("sem PIX para refazer");
+  const vars2 = { nome: esc(lead.first_name ?? ""), oferta: esc(nameOf2(last)), valor: brl(last.amount) };
+  const button = fill(c.message?.last_pix?.button || "\u2705 Gerar meu PIX de {valor}", { valor: vars2.valor });
+  return await sendCard(token2, lead.chat_id, c.message?.media, fill(c.message?.text || "{nome}, seu PIX de {valor} n\xE3o foi conclu\xEDdo. Quer tentar de novo?", vars2), button, `rmk:${c.id}:p`);
+}
+async function redoPix(bot, flow, token2, chatId, leadId, from, campaignId) {
+  const { data: camp } = await db.from("remarketing_campaigns").select("id").eq("id", campaignId).eq("bot_id", bot.id).maybeSingle();
+  const last = camp ? await lastPix(bot, leadId) : null;
+  if (!last) return "Esse pedido n\xE3o est\xE1 mais dispon\xEDvel. Toque em /start para ver as ofertas.";
+  if (last.paid) return "Seu pagamento j\xE1 foi aprovado \u2705";
+  const [offer, ...extras] = last.offers;
+  return await createPix(bot, flow, token2, chatId, leadId, from, { offer, extras, amount: last.amount, total: last.amount, exact: true, kind: "remarketing", campaignId });
 }
 
 // supabase/functions/telegram/notify.ts
@@ -3131,6 +3162,7 @@ async function route(c, kind2, a, b, d = "") {
     return "";
   }
   if (kind2 === "rmk" && a && b === "c") return await buyPromo(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from ?? {}, a);
+  if (kind2 === "rmk" && a && b === "p") return await redoPix(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from ?? {}, a);
   if (kind2 === "rmk" && a) return await onRemarketing(c, a, Number(b));
   if (kind2 === "check" && a) return await onCheck(c, a);
   if (kind2 === "cx" && a && b) return await cxPay(c, a, b);
@@ -3346,6 +3378,7 @@ async function sendOne(c, ctx, lead) {
   const m = c.message ?? {};
   const combo = comboOf(c);
   if (combo) return await sendPromo(ctx.token, lead.chat_id, c, combo, lead.first_name ?? "");
+  if (m.last_pix) return await sendLastPix(ctx.bot, ctx.token, lead, c);
   if (m.media?.length) await sendMedia(ctx.token, lead.chat_id, m.media);
   const text = fill(m.text || "Oi {nome}! Tenho uma condi\xE7\xE3o especial para voc\xEA:", { nome: esc(lead.first_name ?? "") });
   if (m.show_plans !== false) {
