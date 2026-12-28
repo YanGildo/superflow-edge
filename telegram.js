@@ -2508,6 +2508,12 @@ async function cxDeliver(p, token2, chatId) {
 }
 
 // supabase/functions/telegram/promo.ts
+function withVariant(c) {
+  const v = c.variant ? c.message?.variants?.[c.variant - 1] : null;
+  if (!v) return c;
+  const m = c.message;
+  return { ...c, message: { ...m, text: v.text?.trim() ? v.text : m.text, media: v.media?.length ? v.media : m.media } };
+}
 var ENDED = "Essa promo\xE7\xE3o j\xE1 acabou.";
 var comboOf = (c) => {
   const k = c.message?.combo;
@@ -2535,8 +2541,8 @@ async function sendPromo(token2, chatId, c, k, firstName) {
   return await sendCard(token2, chatId, c.message?.media, text, button, `rmk:${c.id}:c`);
 }
 async function campaign(bot, id) {
-  const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message").eq("id", id).eq("bot_id", bot.id).maybeSingle();
-  return data;
+  const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message,variant").eq("id", id).eq("bot_id", bot.id).maybeSingle();
+  return data ? withVariant(data) : null;
 }
 async function promoStart(bot, token2, chatId, param, firstName) {
   const id = parsePromo(param);
@@ -3371,6 +3377,8 @@ async function dailySummary(now = /* @__PURE__ */ new Date()) {
 var BATCH = 150;
 var pause = (ms) => new Promise((r) => setTimeout(r, ms));
 async function startDue() {
+  const { error } = await db.rpc("tg_campaign_repeat_run");
+  if (error) console.error("repeti\xE7\xE3o", error.message);
   const { data } = await db.from("remarketing_campaigns").select("id").eq("status", "agendado").or(`scheduled_at.is.null,scheduled_at.lte.${(/* @__PURE__ */ new Date()).toISOString()}`).limit(20);
   for (const c of data ?? []) await db.rpc("tg_campaign_fill", { _campaign: c.id });
 }
@@ -3422,7 +3430,7 @@ async function runCampaigns() {
   };
   const until = Date.now() + 45e3;
   let budget = BATCH, sent = 0;
-  for (const c of camps ?? []) {
+  for (const c of (camps ?? []).map(withVariant)) {
     if (budget <= 0 || Date.now() > until) break;
     const bot = await loadBot(c.bot_id);
     const token2 = bot ? await botToken(bot).catch(() => "") : "";
