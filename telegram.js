@@ -190,12 +190,22 @@ var API = "https://api.telegram.org";
 var noToken = (e) => {
   throw new Error(String(e?.message ?? e).replace(/bot\d+:[\w-]+/g, "bot***"));
 };
+var isNetwork = (m) => /error sending request|connection (reset|closed|error)|timed out/i.test(m);
+async function call(url, init) {
+  try {
+    return await fetch(url, init());
+  } catch (e) {
+    if (!isNetwork(String(e?.message ?? e))) return noToken(e);
+    await new Promise((r) => setTimeout(r, 1e3));
+    return await fetch(url, init()).catch(noToken);
+  }
+}
 async function tg(token2, method, payload = {}) {
-  const r = await fetch(`${API}/bot${token2}/${method}`, {
+  const r = await call(`${API}/bot${token2}/${method}`, () => ({
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
-  }).catch(noToken);
+  }));
   const b = await r.json().catch(() => ({}));
   if (!b?.ok) throw new Error(b?.description ?? `Telegram ${method} falhou (${r.status})`);
   rememberButtons(payload);
@@ -208,7 +218,7 @@ async function sendQr(token2, chatId, code, caption, extra = {}) {
   form.append("caption", caption);
   for (const [k, v] of Object.entries(extra)) form.append(k, typeof v === "string" ? v : JSON.stringify(v));
   form.append("photo", new Blob([new Uint8Array(png)], { type: "image/png" }), "pix.png");
-  const r = await fetch(`${API}/bot${token2}/sendPhoto`, { method: "POST", body: form }).catch(noToken);
+  const r = await call(`${API}/bot${token2}/sendPhoto`, () => ({ method: "POST", body: form }));
   const b = await r.json().catch(() => ({}));
   if (!b?.ok) throw new Error(b?.description ?? "sendPhoto falhou");
 }
@@ -638,7 +648,7 @@ function readWebhook(body) {
 }
 
 // supabase/functions/telegram/simplepix.ts
-async function call(name, url, init) {
+async function call2(name, url, init) {
   const r = await fetch(url, { ...init, headers: { Accept: "application/json", "Content-Type": "application/json", ...init.headers ?? {} } });
   const b = await r.json().catch(() => ({}));
   if (!r.ok || b?.error) {
@@ -655,12 +665,12 @@ var pushinpay = {
   async create(c, p) {
     const cents = Math.round(p.amount * 100);
     if (cents < 50) throw new Error("PushinPay: valor m\xEDnimo \xE9 R$ 0,50.");
-    const b = await call("PushinPay", `${pushBase(c)}/pix/cashIn`, { method: "POST", headers: pushAuth(c), body: JSON.stringify({ value: cents, webhook_url: p.webhook }) });
+    const b = await call2("PushinPay", `${pushBase(c)}/pix/cashIn`, { method: "POST", headers: pushAuth(c), body: JSON.stringify({ value: cents, webhook_url: p.webhook }) });
     if (!b?.id) throw new Error("PushinPay n\xE3o devolveu o id da cobran\xE7a.");
     return { externalId: String(b.id), code: b.qr_code ?? null, status: String(b.status ?? "created"), raw: b };
   },
   async check(c, id) {
-    const b = await call("PushinPay", `${pushBase(c)}/transactions/${encodeURIComponent(id)}`, { method: "GET", headers: pushAuth(c) });
+    const b = await call2("PushinPay", `${pushBase(c)}/transactions/${encodeURIComponent(id)}`, { method: "GET", headers: pushAuth(c) });
     return { paid: String(b?.status ?? "").toLowerCase() === "paid", raw: b, code: b?.qr_code ?? null };
   },
   async test(c) {
@@ -682,7 +692,7 @@ var WIIN = "https://api-v2.wiinpay.com.br";
 var wiinpay = {
   async create(c, p) {
     if (p.amount < 3) throw new Error("WiinPay: valor m\xEDnimo \xE9 R$ 3,00.");
-    const b = await call("WiinPay", `${WIIN}/payment/create`, {
+    const b = await call2("WiinPay", `${WIIN}/payment/create`, {
       method: "POST",
       body: JSON.stringify({
         api_key: c.token,
@@ -702,7 +712,7 @@ var wiinpay = {
     return { externalId: String(id), code: typeof code === "string" ? code : null, status: "waiting", raw: b };
   },
   async check(c, id) {
-    const b = await call("WiinPay", `${WIIN}/payment/list/${encodeURIComponent(id)}`, { method: "GET", headers: { Authorization: `Bearer ${c.token}` } });
+    const b = await call2("WiinPay", `${WIIN}/payment/list/${encodeURIComponent(id)}`, { method: "GET", headers: { Authorization: `Bearer ${c.token}` } });
     const pay = b?.data?.payment ?? b?.data ?? b;
     const st = String(first(pay?.status, b?.status, "")).toUpperCase();
     return { paid: ["PAID", "APPROVED", "COMPLETED"].includes(st), raw: b, code: first(pay?.qr_code, pay?.qrCode) ?? null };
@@ -728,7 +738,7 @@ var wiinpay = {
 var BASE = "https://api.syncpayments.com.br";
 var PAID = /* @__PURE__ */ new Set(["paid", "completed", "approved", "confirmed", "success", "succeeded", "pago", "aprovado", "concluido"]);
 var tokens = /* @__PURE__ */ new Map();
-async function call2(path, init) {
+async function call3(path, init) {
   const r = await fetch(BASE + path, init);
   const b = await r.json().catch(() => ({}));
   if (!r.ok || b?.error) {
@@ -741,7 +751,7 @@ async function call2(path, init) {
 async function token(c) {
   const hit = tokens.get(c.gatewayId);
   if (hit && hit.exp > Date.now() + 6e4) return hit.token;
-  const b = await call2("/api/partner/v1/auth-token", {
+  const b = await call3("/api/partner/v1/auth-token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ client_id: c.clientId, client_secret: c.clientSecret })
@@ -753,7 +763,7 @@ async function token(c) {
 }
 var auth = async (c) => ({ "Content-Type": "application/json", Authorization: `Bearer ${await token(c)}` });
 async function createCharge2(c, p) {
-  const b = await call2("/api/partner/v1/cash-in", {
+  const b = await call3("/api/partner/v1/cash-in", {
     method: "POST",
     headers: await auth(c),
     body: JSON.stringify({ amount: Number(p.amount.toFixed(2)), description: p.description.slice(0, 120), webhook_url: p.webhook })
@@ -766,7 +776,7 @@ function statusOf(raw) {
   return String(raw?.data?.status ?? raw?.status ?? "").toLowerCase();
 }
 async function check(c, id) {
-  const b = await call2(`/api/partner/v1/transaction/${encodeURIComponent(id)}`, { method: "GET", headers: await auth(c) });
+  const b = await call3(`/api/partner/v1/transaction/${encodeURIComponent(id)}`, { method: "GET", headers: await auth(c) });
   return { paid: PAID.has(statusOf(b)), raw: b, code: b?.data?.pix_code ?? null };
 }
 async function testAuth(c) {
@@ -2508,12 +2518,6 @@ async function cxDeliver(p, token2, chatId) {
 }
 
 // supabase/functions/telegram/promo.ts
-function withVariant(c) {
-  const v = c.variant ? c.message?.variants?.[c.variant - 1] : null;
-  if (!v) return c;
-  const m = c.message;
-  return { ...c, message: { ...m, text: v.text?.trim() ? v.text : m.text, media: v.media?.length ? v.media : m.media } };
-}
 var ENDED = "Essa promo\xE7\xE3o j\xE1 acabou.";
 var comboOf = (c) => {
   const k = c.message?.combo;
@@ -2541,8 +2545,8 @@ async function sendPromo(token2, chatId, c, k, firstName) {
   return await sendCard(token2, chatId, c.message?.media, text, button, `rmk:${c.id}:c`);
 }
 async function campaign(bot, id) {
-  const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message,variant").eq("id", id).eq("bot_id", bot.id).maybeSingle();
-  return data ? withVariant(data) : null;
+  const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message").eq("id", id).eq("bot_id", bot.id).maybeSingle();
+  return data;
 }
 async function promoStart(bot, token2, chatId, param, firstName) {
   const id = parsePromo(param);
@@ -2772,7 +2776,8 @@ ${L.en ? "Access valid until" : "Acesso v\xE1lido at\xE9"} ${dateOf(L, g.ends_at
   }
 }
 async function cxPaid(p, raw) {
-  const { data: upd } = await db.from("payments").update({ status: "pago", paid_at: (/* @__PURE__ */ new Date()).toISOString(), ...raw ? { raw: { ...p.raw ?? {}, confirmacao: raw } } : {} }).eq("id", p.id).neq("status", "pago").select("id").maybeSingle();
+  const { data: upd, error: updError } = await db.from("payments").update({ status: "pago", paid_at: (/* @__PURE__ */ new Date()).toISOString(), ...raw ? { raw: { ...p.raw ?? {}, confirmacao: raw } } : {} }).eq("id", p.id).neq("status", "pago").select("id").maybeSingle();
+  if (updError) console.error("conex\xF5es: venda n\xE3o registrada", p.id, updError.message);
   const bot = p.bot_id ? await loadBot(p.bot_id) : null;
   const { data: lead } = p.lead_id ? await db.from("bot_leads").select("chat_id").eq("id", p.lead_id).maybeSingle() : { data: null };
   const fresh = await cxDeliver(p, bot ? await botToken(bot) : null, lead?.chat_id ?? null);
@@ -3190,7 +3195,7 @@ async function onCallback(bot, token2, cq) {
   } catch (e) {
     console.error("callback", e.message);
     await alert(bot, kind2 === "check" ? "Falha ao conferir um pagamento" : 'Falha ao atender um clique (o lead viu "N\xE3o consegui concluir")', e.message);
-    await db.from("bots").update({ last_error: e.message.slice(0, 300) }).eq("id", bot.id);
+    if (!isNetwork(e.message)) await db.from("bots").update({ last_error: e.message.slice(0, 300) }).eq("id", bot.id);
     answer = "N\xE3o consegui concluir agora. Tente de novo em instantes.";
   }
   await tg(token2, "answerCallbackQuery", { callback_query_id: cq.id, text: answer.slice(0, 190), show_alert: kind2 === "check" }).catch(() => {
@@ -3248,7 +3253,7 @@ async function handleTelegram(req, botId) {
   } catch (e) {
     console.error("telegram", e.message);
     await alert(bot, "Erro ao responder no rob\xF4", e.message);
-    await db.from("bots").update({ last_error: e.message.slice(0, 300) }).eq("id", bot.id);
+    if (!isNetwork(e.message)) await db.from("bots").update({ last_error: e.message.slice(0, 300) }).eq("id", bot.id);
   }
   return new Response("ok");
 }
@@ -3377,8 +3382,6 @@ async function dailySummary(now = /* @__PURE__ */ new Date()) {
 var BATCH = 150;
 var pause = (ms) => new Promise((r) => setTimeout(r, ms));
 async function startDue() {
-  const { error } = await db.rpc("tg_campaign_repeat_run");
-  if (error) console.error("repeti\xE7\xE3o", error.message);
   const { data } = await db.from("remarketing_campaigns").select("id").eq("status", "agendado").or(`scheduled_at.is.null,scheduled_at.lte.${(/* @__PURE__ */ new Date()).toISOString()}`).limit(20);
   for (const c of data ?? []) await db.rpc("tg_campaign_fill", { _campaign: c.id });
 }
@@ -3430,7 +3433,7 @@ async function runCampaigns() {
   };
   const until = Date.now() + 45e3;
   let budget = BATCH, sent = 0;
-  for (const c of (camps ?? []).map(withVariant)) {
+  for (const c of camps ?? []) {
     if (budget <= 0 || Date.now() > until) break;
     const bot = await loadBot(c.bot_id);
     const token2 = bot ? await botToken(bot).catch(() => "") : "";
@@ -3484,6 +3487,33 @@ async function runGroupPosts() {
     }
   }
   return sent;
+}
+
+// supabase/functions/telegram/reconcile.ts
+var MIN = 6e4;
+async function reconcilePix(all) {
+  const now = Date.now(), end = now + 2e4;
+  const out2 = { conferidos: 0, recuperados: 0, falhas: 0 };
+  const { data, error } = await db.from("payments").select("*").eq("status", "gerado").not("external_id", "is", null).not("is_test", "is", true).gte("created_at", new Date(now - (all ? 24 * 60 : 30) * MIN).toISOString()).lte("created_at", new Date(now - 3 * MIN).toISOString()).order("created_at", { ascending: false }).limit(60);
+  if (error) {
+    console.error("confer\xEAncia de pix", error.message);
+    return out2;
+  }
+  const list = data ?? [];
+  for (let i = 0; i < list.length && Date.now() < end; i += 5) {
+    await Promise.all(list.slice(i, i + 5).map(async (p) => {
+      try {
+        out2.conferidos++;
+        if (await confirmAndDeliver(p, { resend: false }) !== "liberado") return;
+        out2.recuperados++;
+        console.warn("pix recuperado sem aviso do gateway", p.id);
+      } catch (e) {
+        out2.falhas++;
+        console.error("confer\xEAncia de pix", p.id, e.message);
+      }
+    }));
+  }
+  return out2;
 }
 
 // supabase/functions/telegram/cron.ts
@@ -3606,7 +3636,7 @@ async function handleCron(req) {
   if (!secret || !sameText(req.headers.get("x-cron-secret") ?? "", String(secret))) return new Response("n\xE3o autorizado", { status: 401 });
   ctxCache.clear();
   const tenth = (/* @__PURE__ */ new Date()).getUTCMinutes() % 10 === 0 || req.headers.get("x-cron-all") === "1";
-  const out2 = { etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
+  const out2 = { pix_conferidos: await reconcilePix(tenth), etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
   return new Response(JSON.stringify(out2), { headers: { "Content-Type": "application/json" } });
 }
 
