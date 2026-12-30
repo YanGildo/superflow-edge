@@ -2121,6 +2121,27 @@ async function accessRemove(subId) {
   await db.from("bot_events").insert({ workspace_id: lead.workspace_id, bot_id: bot.id, lead_id: lead.id, type: "vip_removido", offer_id: s.offer_id, meta: { painel: true } });
   return { ok: true };
 }
+async function sendAccess(token2, lead, c) {
+  const gid = c.message?.access?.group_id;
+  const { data: s } = await db.from("subscriptions").select("id,invite_link,ends_at,vip_groups!inner(chat_id,title)").eq("lead_id", lead.id).eq("vip_group_id", gid).eq("status", "ativa").order("ends_at", { ascending: false, nullsFirst: true }).limit(1).maybeSingle();
+  const g = s?.vip_groups;
+  if (!s || !g || s.ends_at && new Date(s.ends_at).getTime() <= Date.now()) throw new Error("sem acesso ativo a este grupo");
+  const link = await tg(token2, "createChatInviteLink", { chat_id: g.chat_id, member_limit: 1, name: `Acesso ${s.id.slice(0, 8)}` });
+  if (s.invite_link) await tg(token2, "revokeChatInviteLink", { chat_id: g.chat_id, invite_link: s.invite_link }).catch(() => {
+  });
+  await db.from("subscriptions").update({ invite_link: link.invite_link }).eq("id", s.id);
+  const text = fill(c.message?.text || "\u{1F511} {nome}, aqui est\xE1 o seu acesso \u{1F447}", { nome: esc(lead.first_name ?? "") });
+  const label = (c.message?.access?.button || `Entrar: ${g.title}`).slice(0, 64);
+  const extra = { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: label, url: link.invite_link }]] } };
+  const media = (c.message?.media ?? []).filter((m) => m?.url);
+  if (media.length === 1 && media[0].type !== "audio" && text.length <= 1024) {
+    await sendMedia(token2, lead.chat_id, media, { ...extra, caption: text });
+    return text;
+  }
+  if (media.length) await sendMedia(token2, lead.chat_id, media);
+  await tg(token2, "sendMessage", { chat_id: lead.chat_id, text, ...extra });
+  return text;
+}
 
 // supabase/functions/telegram/admin.ts
 var UPDATES = ["message", "callback_query", "my_chat_member", "chat_member"];
@@ -3397,6 +3418,7 @@ async function sendOne(c, ctx, lead) {
   const m = c.message ?? {};
   const combo = comboOf(c);
   if (combo) return await sendPromo(ctx.token, lead.chat_id, c, combo, lead.first_name ?? "");
+  if (m.access) return await sendAccess(ctx.token, lead, c);
   if (m.last_pix) return await sendLastPix(ctx.bot, ctx.token, lead, c);
   if (m.media?.length) await sendMedia(ctx.token, lead.chat_id, m.media);
   const text = fill(m.text || "Oi {nome}! Tenho uma condi\xE7\xE3o especial para voc\xEA:", { nome: esc(lead.first_name ?? "") });
