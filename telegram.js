@@ -200,14 +200,32 @@ async function call(url, init) {
     return await fetch(url, init()).catch(noToken);
   }
 }
-async function tg(token2, method, payload = {}) {
+function withoutFormat(payload) {
+  const strip = (o) => {
+    const { parse_mode: _p, ...rest } = o;
+    for (const k of ["text", "caption"]) if (typeof rest[k] === "string") {
+      rest[k] = rest[k].replace(/<\/?[a-zA-Z][^<>]*>?/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    }
+    return rest;
+  };
+  if (Array.isArray(payload.media)) return { ...payload, media: payload.media.map((m) => strip(m)) };
+  return payload.parse_mode ? strip(payload) : null;
+}
+async function tg(token2, method, payload = {}, retried = false) {
   const r = await call(`${API}/bot${token2}/${method}`, () => ({
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
   }));
   const b = await r.json().catch(() => ({}));
-  if (!b?.ok) throw new Error(b?.description ?? `Telegram ${method} falhou (${r.status})`);
+  if (!b?.ok) {
+    const plain = /can't parse entities/i.test(b?.description ?? "") ? withoutFormat(payload) : null;
+    if (plain && !retried) {
+      console.error("formata\xE7\xE3o quebrada, enviado sem formata\xE7\xE3o", method, b.description);
+      return await tg(token2, method, plain, true);
+    }
+    throw new Error(b?.description ?? `Telegram ${method} falhou (${r.status})`);
+  }
   rememberButtons(payload);
   return b.result;
 }
@@ -2386,7 +2404,7 @@ async function handleAdmin(req) {
     if (b.action === "access_check") return json2(await accessCheck(String(b.subscription_id)));
     if (b.action === "access_resend") return json2(await accessResend(String(b.subscription_id)));
     if (b.action === "access_remove") return json2(await accessRemove(String(b.subscription_id)));
-    if (b.action === "run_block") return json2(await runBlockForTesters(String(b.flow_id), String(b.node_id)));
+    if (b.action === "run_block") return json2(await runBlockForTesters(String(b.flow_id), String(b.node_id), b.board));
     const target = b.bot_id ? await loadBot(b.bot_id) : await loadGateway(b.gateway_id);
     if (b.action === "save_bot_token") return json2(await saveBotToken(auth2, b));
     if (b.action === "set_mode") return json2(await setMode(target, String(b.mode)));
@@ -2455,7 +2473,8 @@ async function setTestLead(b) {
   if (bot?.mode === "ativo" && bot.token_secret_id) await setTestMenu(await botToken(bot), lead.chat_id, await loadFlow(bot), on).catch((e) => console.error("menu teste", e.message));
   return { ok: true };
 }
-async function runBlockForTesters(flowId, nodeId) {
+async function runBlockForTesters(flowId, nodeId, draft) {
+  const screen = Array.isArray(draft?.nodes) && Array.isArray(draft?.edges) ? draft : null;
   const { data: bots } = await db.from("bots").select("id").eq("default_flow_id", flowId).eq("mode", "ativo");
   const ids = (bots ?? []).map((x) => x.id);
   const { data: leads } = ids.length ? await db.from("bot_leads").select("id,bot_id").in("bot_id", ids).eq("is_test", true).eq("is_blocked", false) : { data: [] };
@@ -2463,6 +2482,7 @@ async function runBlockForTesters(flowId, nodeId) {
   let n = 0;
   for (const l of leads) {
     const c = await ctxFor(l.bot_id, l.id);
+    if (c && screen) c.board = screen;
     if (!c || c.flow.id !== flowId || !c.board.nodes.some((x) => x.id === nodeId)) continue;
     await run2(c, nodeId);
     n++;
