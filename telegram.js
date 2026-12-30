@@ -3471,6 +3471,7 @@ async function sendOne(c, ctx, lead) {
   return text;
 }
 var CLAIM = 10;
+var SLOW = /too many requests|retry after/i;
 async function deliverOne(c, ctx, leadId) {
   let status2 = "falhou";
   try {
@@ -3482,6 +3483,8 @@ async function deliverOne(c, ctx, leadId) {
       await logMessage(lead.workspace_id, lead.id, "out", text, "remarketing").catch(() => void 0);
     }
   } catch (e) {
+    if (SLOW.test(e.message)) return null;
+    console.error("remarketing envio", e.message);
     if (/blocked|deactivated|chat not found/i.test(e.message)) {
       status2 = "bloqueado";
       await db.from("bot_leads").update({ is_blocked: true }).eq("id", leadId);
@@ -3489,6 +3492,18 @@ async function deliverOne(c, ctx, leadId) {
   }
   await db.from("remarketing_sends").update({ status: status2, sent_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("campaign_id", c.id).eq("lead_id", leadId).eq("status", "enviando");
   return status2 === "enviado" ? 1 : 0;
+}
+async function deliverMany(c, ctx, ids, sent) {
+  for (let i = 0; i < ids.length; i++) {
+    const n = await deliverOne(c, ctx, ids[i]);
+    if (n === null) {
+      await db.from("remarketing_sends").update({ status: "pendente" }).eq("campaign_id", c.id).in("lead_id", ids.slice(i)).eq("status", "enviando");
+      return false;
+    }
+    if (n) sent();
+    await pause(40);
+  }
+  return true;
 }
 async function closeOrCount(id) {
   const count = async (st) => (await db.from("remarketing_sends").select("lead_id", { count: "exact", head: true }).eq("campaign_id", id).in("status", st)).count;
@@ -3521,11 +3536,10 @@ async function runCampaigns() {
         break;
       }
       if (!ids?.length) break;
-      for (const id of ids) {
-        sent += await deliverOne(c, ctx, id);
-        budget--;
-        await pause(40);
-      }
+      budget -= ids.length;
+      if (!await deliverMany(c, ctx, ids, () => {
+        sent++;
+      })) break;
     }
     await closeOrCount(c.id);
     if (over(c)) await db.from("remarketing_campaigns").update({ status: "concluido", finished_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", c.id).eq("status", "enviando");
