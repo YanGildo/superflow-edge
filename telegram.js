@@ -1247,10 +1247,19 @@ async function createPix(bot, flow, token2, chatId, leadId, from, o) {
 }
 
 // supabase/functions/telegram/combo.ts
+function allPrice(cfg, have) {
+  const ids = cfg.offer_ids ?? [], price = Number(cfg.all_price ?? 0);
+  if (!(price > 0) || ids.length < 2 || cfg.all_until && Date.now() >= new Date(cfg.all_until).getTime()) return 0;
+  if (ids.filter((x) => cfg.exclusive?.includes(x)).length > 1) return 0;
+  return ids.every((id) => have.some((o) => o.id === id)) ? price : 0;
+}
+var allLabel = (total, full) => ` (-${Math.floor((1 - total / full) * 100)}%)`;
 var fixedFor = (cfg, n) => (cfg.prices ?? []).find((p) => Number(p.qty) === n && Number(p.price) > 0);
 var comboPct = (cfg, n) => Math.min(90, Math.max(0, ...(cfg.tiers ?? []).filter((t) => n >= Number(t.min)).map((t) => Number(t.pct))));
 function comboPrice(cfg, sel, L = PT_LOC) {
   const full = Math.round(sel.reduce((t, o) => t + Number(o.price), 0) * 100) / 100;
+  const every = allPrice(cfg, sel);
+  if (every && every < full) return { total: every, full, label: allLabel(every, full) };
   if (cfg.price_mode === "fixed") {
     const f = fixedFor(cfg, sel.length);
     const total = f ? Math.min(full, Number(f.price)) : full;
@@ -1259,7 +1268,11 @@ function comboPrice(cfg, sel, L = PT_LOC) {
   const pct = comboPct(cfg, sel.length);
   return { total: discounted(full, pct), full, label: pct ? ` (-${pct}%)` : "" };
 }
-function comboRules(cfg, L = PT_LOC) {
+function comboRules(cfg, L = PT_LOC, have = []) {
+  const every = allPrice(cfg, have);
+  return [tierRules(cfg, L), every ? `\u{1F525} ${L.en ? "All" : "Todos os"} ${cfg.offer_ids.length}: <b>${L.m(every)}</b>` : ""].filter(Boolean).join("\n");
+}
+function tierRules(cfg, L) {
   const items = (n) => n === 1 ? "item" : L.en ? "items" : "itens";
   if (cfg.price_mode === "fixed") {
     return (cfg.prices ?? []).filter((p) => Number(p.price) > 0).sort((a, b) => a.qty - b.qty).map((p) => `${p.qty} ${items(p.qty)}: <b>${L.m(Number(p.price))}</b>`).join("\n");
@@ -1267,13 +1280,19 @@ function comboRules(cfg, L = PT_LOC) {
   return (cfg.tiers ?? []).filter((t) => t.pct > 0).map((t) => `${t.min}+ ${items(2)}: <b>-${t.pct}%</b>`).join("\n");
 }
 function toggle(cfg, picked, id) {
+  if (id === "all") return [...cfg.offer_ids ?? []];
   const ex = cfg.exclusive ?? [];
   return picked.includes(id) ? picked.filter((x) => x !== id) : [...picked.filter((x) => !(ex.includes(id) && ex.includes(x))), id];
+}
+function allButton(cfg, have, picked, cb, L = PT_LOC) {
+  const every = allPrice(cfg, have);
+  return every && !allPrice(cfg, picked) ? [[{ text: `\u{1F525} ${L.en ? "Select all" : "Marcar todos os"} ${cfg.offer_ids.length} \xB7 ${L.m(every)}`, callback_data: cb }]] : [];
 }
 function comboKeyboard(cfg, offers, picked, cb, ok2, paint2, L = PT_LOC) {
   const custom = cfg.plan_buttons ?? {};
   const rows = offers.map((o) => [paint2({ text: `${picked.includes(o.id) ? "\u2705" : "\u2B1C"} ${(custom[o.id]?.text || `${o.name} \xB7 {valor}`).replace(/\{valor\}/g, L.m(Number(o.price)))}`.slice(0, 64), callback_data: cb(o.id) }, custom[o.id]?.color ?? null)]);
   const sel = offers.filter((o) => picked.includes(o.id));
+  rows.push(...allButton(cfg, offers, sel, cb("all"), L));
   if (sel.length) {
     const p = comboPrice(cfg, sel, L);
     rows.push([paint2({ text: `${cfg.finish_text || L.t("\u{1F4B0} Finalizar")} \xB7 ${L.m(p.total)}${p.label}`.slice(0, 64), callback_data: ok2 }, "success")]);
@@ -1291,6 +1310,8 @@ function bumpPrice(cfg, base2, sel, L = PT_LOC) {
   const b = bumpSel(base2, sel);
   if (!cfg.extras_only) return { ...comboPrice(cfg, b.all, L), b };
   const round = (n) => Math.round(n * 100) / 100;
+  const every = allPrice(cfg, b.all), sum = round(b.all.reduce((t, o) => t + Number(o.price), 0));
+  if (every && every < sum) return { total: every, full: sum, label: allLabel(every, sum), b };
   const main = Number(b.main.price);
   const fullEx = round(b.extras.reduce((t, o) => t + Number(o.price), 0));
   let ex = fullEx, label = "";
@@ -1552,6 +1573,7 @@ function bumpKb(c, n, offers, picked, base2) {
   const rows = offers.map((o) => [paint({ text: `${picked.includes(o.id) ? "\u2705" : "\u2B1C"} ${custom[o.id]?.text ? custom[o.id].text.replace(/\{valor\}/g, L.m(Number(o.price))) : label(o)}`.slice(0, 64), callback_data: `g:${n.id}:t:${o.id}` }, custom[o.id]?.color ?? null)]);
   const sel = offers.filter((o) => picked.includes(o.id));
   const p = bumpPrice(d, base2, sel, L);
+  rows.push(...allButton(d, [base2, ...offers], p.b.all, `g:${n.id}:t:all`, L));
   rows.push([sel.length ? paint({ text: `${d.finish_text || L.t("\u{1F4B0} Finalizar")} \xB7 ${L.m(p.total)}${p.label}`.slice(0, 64), callback_data: `g:${n.id}:ok` }, "success") : paint({ text: `${d.skip_text || L.t("\u27A1\uFE0F N\xE3o, quero s\xF3 o meu plano")} \xB7 ${L.m(base2.price)}`.slice(0, 64), callback_data: `g:${n.id}:ok` }, null)]);
   return withEyes(c, n, rows);
 }
@@ -1566,7 +1588,7 @@ async function runCombo(c, n) {
   }
   await setState(c, { ...bb?.s ?? await getState(c), combo: [] });
   const L = loc(c.flow);
-  const rules = [comboRules(d, L), bb ? upgradeNote(bb.base, offers, L) : ""].filter(Boolean).join("\n\n");
+  const rules = [comboRules(d, L, bb ? [bb.base, ...offers] : offers), bb ? upgradeNote(bb.base, offers, L) : ""].filter(Boolean).join("\n\n");
   const v = { ...vars(c), produto: esc(bb?.base.name ?? ""), valor: L.m(bb?.base.price ?? 0) };
   const text = `${fill(d.text || L.t(bb ? "Antes de pagar: quer levar mais grupos com desconto? \u{1F447}" : "Monte seu combo \u{1F447}"), v)}${rules ? `
 
@@ -3076,7 +3098,7 @@ async function onFormCombo(c, action, offerId) {
   const save = (p) => db.from("tg_board_state").upsert({ ...key2, ctx: { ...data?.ctx ?? {}, combo: p }, updated_at: (/* @__PURE__ */ new Date()).toISOString() });
   if (action === "open") {
     await save([]);
-    const rules = comboRules(cfg);
+    const rules = comboRules(cfg, void 0, offers);
     const text = `${fill(cfg.text || "Monte seu combo \u{1F447}", { nome: esc(c.cq.from.first_name ?? "") })}${rules ? `
 
 ${rules}` : ""}`;
