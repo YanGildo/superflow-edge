@@ -3499,15 +3499,16 @@ async function runGroupPosts() {
 
 // supabase/functions/telegram/reconcile.ts
 var MIN = 6e4;
-async function reconcilePix(all) {
+var AGES = /* @__PURE__ */ new Set([5, 15, 30, 60, 180, 720, 1380]);
+async function reconcilePix() {
   const now = Date.now(), end = now + 2e4;
   const out2 = { conferidos: 0, recuperados: 0, falhas: 0 };
-  const { data, error } = await db.from("payments").select("*").eq("status", "gerado").not("external_id", "is", null).not("is_test", "is", true).gte("created_at", new Date(now - (all ? 24 * 60 : 30) * MIN).toISOString()).lte("created_at", new Date(now - 3 * MIN).toISOString()).order("created_at", { ascending: false }).limit(60);
+  const { data, error } = await db.from("payments").select("*").eq("status", "gerado").not("external_id", "is", null).not("is_test", "is", true).gte("created_at", new Date(now - 24 * 60 * MIN).toISOString()).lte("created_at", new Date(now - 4 * MIN).toISOString()).order("created_at", { ascending: false }).limit(500);
   if (error) {
     console.error("confer\xEAncia de pix", error.message);
     return out2;
   }
-  const list = data ?? [];
+  const list = (data ?? []).filter((p) => AGES.has(Math.floor((now - Date.parse(p.created_at)) / MIN)));
   for (let i = 0; i < list.length && Date.now() < end; i += 5) {
     await Promise.all(list.slice(i, i + 5).map(async (p) => {
       try {
@@ -3644,7 +3645,7 @@ async function handleCron(req) {
   if (!secret || !sameText(req.headers.get("x-cron-secret") ?? "", String(secret))) return new Response("n\xE3o autorizado", { status: 401 });
   ctxCache.clear();
   const tenth = (/* @__PURE__ */ new Date()).getUTCMinutes() % 10 === 0 || req.headers.get("x-cron-all") === "1";
-  const out2 = { pix_conferidos: await reconcilePix(tenth), etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
+  const out2 = { pix_conferidos: await reconcilePix(), etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
   return new Response(JSON.stringify(out2), { headers: { "Content-Type": "application/json" } });
 }
 
