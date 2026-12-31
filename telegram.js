@@ -1994,6 +1994,56 @@ async function customCharge(auth2, b) {
   return { ok: true, message: said };
 }
 
+// supabase/functions/telegram/talk.ts
+var wait = (ms) => new Promise((r) => setTimeout(r, ms));
+var typing = (t) => Math.min(5e3, 1500 + t.length * 30);
+var TYPES = { photo: "\u{1F4F7} Imagem", video: "\u{1F3AC} V\xEDdeo", audio: "\u{1F3B5} \xC1udio" };
+function readBody(b) {
+  const raw = Array.isArray(b.msgs) ? b.msgs : [b.text];
+  const msgs = raw.map((t) => String(t ?? "").trim().slice(0, 4e3)).filter(Boolean).slice(0, 5);
+  const m = b.media;
+  const media = m && /^https:\/\//.test(String(m.url ?? "")) && m.type in TYPES ? { url: String(m.url), type: m.type } : null;
+  if (!msgs.length && !media) throw new Error("Escreva a mensagem.");
+  return { msgs, media };
+}
+async function sendToLead(auth2, b) {
+  const { data: lead } = await db.from("bot_leads").select("id,workspace_id,bot_id,chat_id").eq("id", b.lead_id).maybeSingle();
+  if (!lead) throw new Error("Lead n\xE3o encontrado.");
+  const { data: lvl } = await asUser(auth2).rpc("member_level", { _ws: lead.workspace_id, _module: "telegram" });
+  if (Number(lvl) < 2) throw new Error("Voc\xEA n\xE3o tem permiss\xE3o para mandar mensagens.");
+  const { msgs, media } = readBody(b);
+  const bot = await loadBot(lead.bot_id);
+  if (!bot) throw new Error("Rob\xF4 n\xE3o encontrado.");
+  const token2 = await botToken(bot);
+  const log = (text) => logMessage(lead.workspace_id, lead.id, "out", text, "painel", void 0, /* @__PURE__ */ new Date());
+  let sent = 0;
+  try {
+    if (media) {
+      await sendMedia(token2, lead.chat_id, [media]);
+      await log(TYPES[media.type]);
+      sent++;
+    }
+    for (const text of msgs) {
+      if (sent) {
+        await tg(token2, "sendChatAction", { chat_id: lead.chat_id, action: "typing" }).catch(() => {
+        });
+        await wait(typing(text));
+      }
+      await tg(token2, "sendMessage", { chat_id: lead.chat_id, text });
+      await log(text);
+      sent++;
+    }
+  } catch (e) {
+    const m = e.message;
+    if (/blocked|deactivated/i.test(m)) {
+      await db.from("bot_leads").update({ is_blocked: true }).eq("id", lead.id);
+      throw new Error("Esse lead bloqueou o rob\xF4.");
+    }
+    throw new Error(sent ? `S\xF3 ${sent} de ${msgs.length + (media ? 1 : 0)} foram enviadas: ${m}` : m);
+  }
+  return { ok: true, sent };
+}
+
 // supabase/functions/telegram/webhooks.ts
 var MAX_TRIES = 4;
 var MAX_FAILS = 5;
@@ -2178,8 +2228,55 @@ async function runMediaCache() {
   return sent;
 }
 
-// supabase/functions/telegram/access.ts
+// supabase/functions/telegram/member.ts
 var INSIDE = ["member", "administrator", "creator", "restricted"];
+var memberOf = (m) => INSIDE.includes(m.status ?? "") && m.is_member !== false ? "dentro" : m.status === "kicked" ? "banido" : "fora";
+async function saveMember(subIds, st) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  await db.from("subscriptions").update({ member_at: now, ...st ? { member_status: st } : {} }).in("id", subIds);
+  if (st === "dentro") await db.from("subscriptions").update({ joined_at: now }).in("id", subIds).is("joined_at", null);
+}
+async function askMember(token2, chatId, userId) {
+  try {
+    return memberOf(await tg(token2, "getChatMember", { chat_id: chatId, user_id: userId }));
+  } catch (e) {
+    if (/user not found|participant_id_invalid|member not found/i.test(e.message)) return "fora";
+    throw e;
+  }
+}
+async function onMemberChange(bot, u) {
+  const user = u.new_chat_member?.user?.id;
+  if (!user || !u.chat?.id) return;
+  const [{ data: g }, { data: lead }] = await Promise.all([
+    db.from("vip_groups").select("id").eq("bot_id", bot.id).eq("chat_id", u.chat.id).maybeSingle(),
+    db.from("bot_leads").select("id").eq("bot_id", bot.id).eq("telegram_user_id", user).maybeSingle()
+  ]);
+  if (!g || !lead) return;
+  const { data } = await db.from("subscriptions").select("id").eq("lead_id", lead.id).eq("vip_group_id", g.id).eq("status", "ativa");
+  if (data?.length) await saveMember(data.map((s) => s.id), memberOf(u.new_chat_member));
+}
+async function runMembers() {
+  const { data } = await db.from("subscriptions").select("id,bot_leads!inner(telegram_user_id),vip_groups!inner(chat_id,bot_id)").eq("status", "ativa").or(`member_at.is.null,member_at.lt.${new Date(Date.now() - 864e5).toISOString()}`).order("member_at", { nullsFirst: true }).limit(20);
+  const tokens2 = /* @__PURE__ */ new Map();
+  let n = 0;
+  for (const s of data ?? []) {
+    const id = s.vip_groups.bot_id;
+    if (!tokens2.has(id)) {
+      const b = await loadBot(id);
+      tokens2.set(id, b ? await botToken(b).catch(() => "") : "");
+    }
+    const token2 = tokens2.get(id);
+    const st = token2 ? await askMember(token2, s.vip_groups.chat_id, s.bot_leads.telegram_user_id).catch((e) => {
+      console.error("membro", e.message);
+      return null;
+    }) : null;
+    await saveMember([s.id], st);
+    if (st) n++;
+  }
+  return n;
+}
+
+// supabase/functions/telegram/access.ts
 async function load(subId) {
   const { data: s } = await db.from("subscriptions").select("id,workspace_id,lead_id,vip_group_id,offer_id,status").eq("id", subId).maybeSingle();
   if (!s) throw new Error("Acesso n\xE3o encontrado.");
@@ -2194,11 +2291,11 @@ async function load(subId) {
 }
 async function accessCheck(subId) {
   const { lead, g, token: token2 } = await load(subId);
-  const m = await tg(token2, "getChatMember", { chat_id: g.chat_id, user_id: lead.telegram_user_id }).catch((e) => {
+  const st = await askMember(token2, g.chat_id, lead.telegram_user_id).catch((e) => {
     throw new Error(`O Telegram n\xE3o respondeu: ${e.message}`);
   });
-  const inside = INSIDE.includes(m.status) && m.is_member !== false;
-  return { inside, status: m.status, label: inside ? "Est\xE1 no grupo" : m.status === "kicked" ? "Banido do grupo" : "Fora do grupo" };
+  await saveMember([subId], st);
+  return { inside: st === "dentro", status: st, label: st === "dentro" ? "Est\xE1 no grupo" : st === "banido" ? "Banido do grupo" : "Fora do grupo" };
 }
 async function accessResend(subId) {
   const { s, lead, g, token: token2 } = await load(subId);
@@ -2447,28 +2544,6 @@ async function cxMedia(ws, fileId) {
   const ext = f.file_path.split(".").pop()?.toLowerCase() ?? "jpg";
   const mime = ext === "mp4" ? "video/mp4" : ext === "png" ? "image/png" : ext === "gif" ? "image/gif" : "image/jpeg";
   return { data: `data:${mime};base64,${btoa(s)}` };
-}
-async function sendToLead(auth2, b) {
-  const { data: lead } = await db.from("bot_leads").select("id,workspace_id,bot_id,chat_id").eq("id", b.lead_id).maybeSingle();
-  if (!lead) throw new Error("Lead n\xE3o encontrado.");
-  const { data: lvl } = await asUser(auth2).rpc("member_level", { _ws: lead.workspace_id, _module: "telegram" });
-  if (Number(lvl) < 2) throw new Error("Voc\xEA n\xE3o tem permiss\xE3o para mandar mensagens.");
-  const text = String(b.text ?? "").trim().slice(0, 4e3);
-  if (!text) throw new Error("Escreva a mensagem.");
-  const bot = await loadBot(lead.bot_id);
-  if (!bot) throw new Error("Rob\xF4 n\xE3o encontrado.");
-  try {
-    await tg(await botToken(bot), "sendMessage", { chat_id: lead.chat_id, text });
-  } catch (e) {
-    const m = e.message;
-    if (/blocked|deactivated/i.test(m)) {
-      await db.from("bot_leads").update({ is_blocked: true }).eq("id", lead.id);
-      throw new Error("Esse lead bloqueou o rob\xF4.");
-    }
-    throw e;
-  }
-  await logMessage(lead.workspace_id, lead.id, "out", text, "painel");
-  return { ok: true };
 }
 async function handleAdmin(req) {
   const auth2 = req.headers.get("authorization") ?? "";
@@ -3474,7 +3549,7 @@ async function handleTelegram(req, botId) {
     } else if (m?.chat?.type === "private") await onOtherMessage(bot, m);
     else if (u.callback_query) await onCallback(bot, token2, u.callback_query);
     else if (u.my_chat_member) await onChatMember(bot, u.my_chat_member);
-    else if (u.chat_member) await onMemberJoined(bot, token2, u.chat_member);
+    else if (u.chat_member) await Promise.all([onMemberJoined(bot, token2, u.chat_member), onMemberChange(bot, u.chat_member)]);
   } catch (e) {
     console.error("telegram", e.message);
     await alert(bot, "Erro ao responder no rob\xF4", e.message);
@@ -3604,7 +3679,7 @@ async function dailySummary(now = /* @__PURE__ */ new Date()) {
 }
 
 // supabase/functions/telegram/reply.ts
-var wait = (ms) => new Promise((r) => setTimeout(r, ms));
+var wait2 = (ms) => new Promise((r) => setTimeout(r, ms));
 async function sendReply(token2, lead, replies) {
   const r = replies[lead.id], msgs = (r?.msgs ?? []).filter((t) => t?.trim());
   if (!msgs.length) throw new Error("sem resposta escrita para esta pessoa");
@@ -3616,7 +3691,7 @@ async function sendReply(token2, lead, replies) {
     await logMessage(lead.workspace_id, lead.id, "out", text, "painel", void 0, /* @__PURE__ */ new Date()).catch(() => void 0);
     await tg(token2, "sendChatAction", { chat_id: lead.chat_id, action: "typing" }).catch(() => {
     });
-    await wait(2500);
+    await wait2(2500);
   }
   return msgs[msgs.length - 1];
 }
@@ -3949,7 +4024,7 @@ async function handleCron(req) {
   if (!secret || !sameText(req.headers.get("x-cron-secret") ?? "", String(secret))) return new Response("n\xE3o autorizado", { status: 401 });
   ctxCache.clear();
   const tenth = (/* @__PURE__ */ new Date()).getUTCMinutes() % 10 === 0 || req.headers.get("x-cron-all") === "1";
-  const out2 = { pix_conferidos: await reconcilePix(), gateways_trocadas: await runGatewayAuto(), segundo_codigo: await runRescue(), etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
+  const out2 = { pix_conferidos: await reconcilePix(), gateways_trocadas: await runGatewayAuto(), segundo_codigo: await runRescue(), etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), membros: await runMembers(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
   return new Response(JSON.stringify(out2), { headers: { "Content-Type": "application/json" } });
 }
 
