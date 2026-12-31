@@ -604,11 +604,42 @@ async function schedulePixSeq(bot, leadId) {
   await enqueue(seq.map((s) => ({ workspace_id: bot.workspace_id, step_id: s.id, lead_id: leadId, bot_id: bot.id, due_at: later2(s.delay_min) })));
 }
 
+// supabase/functions/telegram/gwrule.ts
+var MIN_AGE_MIN = 10;
+var HOLD_H = 3;
+var BACK_H = 12;
+var STREAK = 6;
+var LAST = 10;
+var LAST_MIN = 2;
+function onBackup(b, now = Date.now()) {
+  if (!b.backup_gateway_id || b.gw_mode === "principal") return false;
+  if (b.gw_mode === "reserva") return !b.gw_until || Date.parse(b.gw_until) > now;
+  return !!b.gw_until && Date.parse(b.gw_until) > now;
+}
+function gatewayOrder(b, principal, now = Date.now()) {
+  const list = onBackup(b, now) ? [b.backup_gateway_id, principal] : [principal, b.backup_gateway_id];
+  return [...new Set(list.filter(Boolean))];
+}
+function byPerson(rows) {
+  const m = /* @__PURE__ */ new Map();
+  rows.forEach((r, i) => {
+    const k = r.lead_id ?? `sem-${i}`;
+    m.set(k, (m.get(k) ?? false) || r.paid);
+  });
+  return [...m.values()];
+}
+function badApproval(people) {
+  if (people.length >= STREAK && people.slice(0, STREAK).every((p) => !p)) return `${STREAK} pessoas seguidas geraram o PIX e n\xE3o pagaram`;
+  const last = people.slice(0, LAST), paid = last.filter(Boolean).length;
+  return last.length === LAST && paid <= LAST_MIN ? `s\xF3 ${paid} das \xFAltimas ${LAST} pessoas pagaram` : null;
+}
+
 // supabase/functions/telegram/nxgate.ts
 var base = (c) => c.sandbox ? "https://sandbox.nxgate.com.br" : "https://api.nxgate.com.br";
 async function post(c, path, body, headers = {}) {
   const r = await fetch(base(c) + path, {
     method: "POST",
+    signal: AbortSignal.timeout(12e3),
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ api_key: c.apiKey, ...body })
   });
@@ -757,7 +788,7 @@ var BASE = "https://api.syncpayments.com.br";
 var PAID = /* @__PURE__ */ new Set(["paid", "completed", "approved", "confirmed", "success", "succeeded", "pago", "aprovado", "concluido"]);
 var tokens = /* @__PURE__ */ new Map();
 async function call3(path, init) {
-  const r = await fetch(BASE + path, init);
+  const r = await fetch(BASE + path, { signal: AbortSignal.timeout(12e3), ...init });
   const b = await r.json().catch(() => ({}));
   if (!r.ok || b?.error) {
     const why = b?.message ?? b?.error ?? `erro ${r.status}`;
@@ -868,20 +899,18 @@ async function candidatesOnly(ws, ids) {
   const list = data ?? [];
   return ids.map((id) => list.find((g) => g.id === id)).filter(Boolean);
 }
+var principalOf = (bot, flow, shared = false) => shared ? bot.gateway_id : flow?.settings?.gateway_id || bot.gateway_id;
 async function selectedForBot(bot, flow) {
-  const { data: linked, error: linkError } = flow ? await db.from("bots").select("id").eq("workspace_id", bot.workspace_id).eq("mode", "ativo").eq("default_flow_id", flow.id).limit(2) : { data: null, error: null };
-  if (linkError) return [];
-  const id = (linked?.length ?? 0) > 1 ? bot.gateway_id : flow?.settings?.gateway_id || bot.gateway_id;
-  if (!id) return [];
-  const [gateway] = await candidatesOnly(bot.workspace_id, [id]);
-  if (!gateway || gateway.reserved_for && gateway.reserved_for !== bot.id) return [];
-  const { data: activeBots, error: botsError } = await db.from("bots").select("id,default_flow_id,gateway_id").eq("workspace_id", bot.workspace_id).eq("mode", "ativo");
-  if (botsError || !activeBots) return [];
-  if (activeBots.some((other) => other.id !== bot.id && other.gateway_id === id)) return [];
-  const { data: flows, error: flowsError } = await db.from("bot_flows").select("id,settings").eq("workspace_id", bot.workspace_id).contains("settings", { gateway_id: id });
-  if (flowsError || !flows) return [];
-  const usedByOther = flows.some((other) => activeBots.some((owner) => owner.id !== bot.id && owner.default_flow_id === other.id));
-  return usedByOther ? [] : [gateway];
+  const { data: activeBots, error } = await db.from("bots").select("id,default_flow_id,gateway_id,backup_gateway_id").eq("workspace_id", bot.workspace_id).eq("mode", "ativo");
+  if (error || !activeBots) return [];
+  const shared = !!flow && activeBots.filter((b) => b.default_flow_id === flow.id).length > 1;
+  const ids = gatewayOrder(bot, principalOf(bot, flow, shared));
+  if (!ids.length) return [];
+  const others = activeBots.filter((b) => b.id !== bot.id);
+  const { data: flows, error: flowsError } = others.length ? await db.from("bot_flows").select("id,settings").in("id", others.map((b) => b.default_flow_id).filter(Boolean)) : { data: [], error: null };
+  if (flowsError) return [];
+  const taken = new Set([...others.flatMap((b) => [b.gateway_id, b.backup_gateway_id]), ...(flows ?? []).filter((f) => f.id !== flow?.id).map((f) => f.settings?.gateway_id)].filter(Boolean));
+  return (await candidatesOnly(bot.workspace_id, ids.filter((id) => !taken.has(id)))).filter((g) => !g.reserved_for || g.reserved_for === bot.id);
 }
 async function markFailure(g, message) {
   await db.from("gateways").update({ last_error: message.slice(0, 300), last_error_at: (/* @__PURE__ */ new Date()).toISOString(), fail_count: (g.fail_count ?? 0) + 1 }).eq("id", g.id);
@@ -919,6 +948,25 @@ async function verifySignature(provider, secret, req, raw) {
   return await validSignature(secret, req.headers.get("x-nxgate-timestamp"), req.headers.get("x-nxgate-signature"), raw);
 }
 
+// supabase/functions/telegram/alerts.ts
+async function alert(bot, what, detail = "") {
+  try {
+    const flow = await loadFlow(bot);
+    const gid = flow?.settings.alert_group_id;
+    if (!gid) return;
+    const { data: ok2 } = await db.rpc("rate_ok", { _key: `alert:${bot.id}:${what}:${detail.slice(0, 80)}`, _max: 1, _secs: 900 });
+    if (ok2 === false) return;
+    const { data: grp } = await db.from("vip_groups").select("chat_id").eq("id", gid).maybeSingle();
+    if (!grp) return;
+    const text = `\u26A0\uFE0F <b>Alerta \xB7 @${esc(bot.username ?? bot.name)}</b>
+${esc(what)}${detail ? `
+<code>${esc(detail.slice(0, 500))}</code>` : ""}`;
+    await tg(await botToken(bot), "sendMessage", { chat_id: grp.chat_id, text, parse_mode: "HTML" });
+  } catch (e) {
+    console.error("alerta", e.message);
+  }
+}
+
 // supabase/functions/telegram/tracking.ts
 var META = { start: "Lead", pix: "InitiateCheckout", paid: "Purchase" };
 var TIKTOK = { start: "Contact", pix: "InitiateCheckout", paid: "CompletePayment" };
@@ -928,7 +976,7 @@ async function sha(v) {
   const b = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
-var utc = (iso) => iso ? new Date(iso).toISOString().slice(0, 19).replace("T", " ") : null;
+var utc = (iso2) => iso2 ? new Date(iso2).toISOString().slice(0, 19).replace("T", " ") : null;
 async function profileOf(bot) {
   if (!bot.default_flow_id) return null;
   const { data: f } = await db.from("bot_flows").select("tracking_profile_id").eq("id", bot.default_flow_id).maybeSingle();
@@ -1069,25 +1117,6 @@ async function attachOrigin(ws, leadId, param) {
   if (link) await db.from("bot_leads").update({ link_id: link.id }).eq("id", leadId).is("link_id", null);
 }
 
-// supabase/functions/telegram/alerts.ts
-async function alert(bot, what, detail = "") {
-  try {
-    const flow = await loadFlow(bot);
-    const gid = flow?.settings.alert_group_id;
-    if (!gid) return;
-    const { data: ok2 } = await db.rpc("rate_ok", { _key: `alert:${bot.id}:${what}:${detail.slice(0, 80)}`, _max: 1, _secs: 900 });
-    if (ok2 === false) return;
-    const { data: grp } = await db.from("vip_groups").select("chat_id").eq("id", gid).maybeSingle();
-    if (!grp) return;
-    const text = `\u26A0\uFE0F <b>Alerta \xB7 @${esc(bot.username ?? bot.name)}</b>
-${esc(what)}${detail ? `
-<code>${esc(detail.slice(0, 500))}</code>` : ""}`;
-    await tg(await botToken(bot), "sendMessage", { chat_id: grp.chat_id, text, parse_mode: "HTML" });
-  } catch (e) {
-    console.error("alerta", e.message);
-  }
-}
-
 // supabase/functions/telegram/card.ts
 var PENDING = "\u{1F4B3} <b>{plano}</b> \u2014 {valor}\n\nCard checkout is being set up and will be available very soon. Tap below to talk to our support and get access now \u{1F447}";
 var isCard = (flow) => flow?.settings.pay_method === "card";
@@ -1196,12 +1225,19 @@ async function createPix(bot, flow, token2, chatId, leadId, from, o) {
   const total = realOne ? 1 : Math.round(base2 * 100 + cents) / 100;
   const label = [o.offer.name, ...extras.map((x) => x.name)].join(" + ");
   const since2 = new Date(Date.now() - 20 * 6e4).toISOString();
-  const list = o.only ? await candidatesOnly(bot.workspace_id, o.only) : await selectedForBot(bot, flow);
+  const chosen = o.only ? await candidatesOnly(bot.workspace_id, o.only) : await selectedForBot(bot, flow);
+  const list = o.avoid ? [...chosen.filter((g) => g.id !== o.avoid), ...chosen.filter((g) => g.id === o.avoid)] : chosen;
   if (!list.length) return "Pagamento indispon\xEDvel no momento.";
   let rq = db.from("payments").select("*").eq("lead_id", leadId).eq("offer_id", o.offer.id).eq("kind", o.kind).eq("gateway_id", list[0].id).eq("amount", total).eq("status", "gerado").gte("created_at", since2);
   if (o.cxTarget) rq = rq.eq("cx_target", o.cxTarget);
   const { data: recent } = await rq.order("created_at", { ascending: false }).limit(1).maybeSingle();
+  const intro = async () => {
+    if (!o.intro) return;
+    await tg(token2, "sendMessage", { chat_id: chatId, text: o.intro });
+    await logMessage(bot.workspace_id, leadId, "out", o.intro, "painel");
+  };
   if (recent) {
+    await intro();
     await sendPix(bot, flow, token2, chatId, recent, label, from.first_name ?? "");
     return "Reenviei o seu PIX.";
   }
@@ -1227,6 +1263,7 @@ async function createPix(bot, flow, token2, chatId, leadId, from, o) {
     campaign_id: o.campaignId ?? null,
     is_test: test2,
     cx_target: o.cxTarget ?? null,
+    rescue_of: o.rescueOf ?? null,
     external_id: charge.externalId,
     amount: total,
     pix_code: charge.code,
@@ -1235,6 +1272,8 @@ async function createPix(bot, flow, token2, chatId, leadId, from, o) {
   }).select("*").single();
   if (error) throw new Error(error.message);
   if (o.onCreated) await o.onCreated(p).catch((e) => console.error("quadro pix", e.message));
+  if (tried.length) later(alert(bot, `${tried.join(" e ")} falhou ao gerar um PIX. Saiu pela ${gw.name}, o cliente n\xE3o percebeu.`));
+  await intro();
   await sendPix(bot, flow, token2, chatId, p, label, from.first_name ?? "");
   if (test2) {
     await tg(token2, "sendMessage", { chat_id: chatId, parse_mode: "HTML", text: "\u{1F9EA} <b>Modo teste:</b> este PIX \xE9 de mentira. Toque em <b>Verificar status</b> (ou J\xE1 paguei) para simular o pagamento aprovado." });
@@ -1242,7 +1281,7 @@ async function createPix(bot, flow, token2, chatId, leadId, from, o) {
   }
   if (realOne) await tg(token2, "sendMessage", { chat_id: chatId, parse_mode: "HTML", text: "\u{1F9EA} <b>Conta do dono:</b> este PIX \xE9 de verdade, mas sai por <b>R$ 1,00</b> (o pre\xE7o real seria " + brl(base2) + "). Pagando, a entrega \xE9 a real." });
   await track("pix", { bot, leadId, payment: p, label });
-  if (flow?.settings?.engine !== "quadro" && o.kind !== "renovacao") later(schedulePixSeq(bot, leadId));
+  if (flow?.settings?.engine !== "quadro" && o.kind !== "renovacao" && !o.rescueOf) later(schedulePixSeq(bot, leadId));
   return "PIX gerado!";
 }
 
@@ -1925,6 +1964,36 @@ async function testCharge(bot, amount) {
   return { valor: value, gateway: gateway.name };
 }
 
+// supabase/functions/telegram/charge.ts
+var CUSTOM = "personalizada";
+async function customCharge(auth2, b) {
+  const { data: lead } = await db.from("bot_leads").select("id,workspace_id,bot_id,chat_id,first_name,last_name,is_blocked,banned").eq("id", b.lead_id).maybeSingle();
+  if (!lead) throw new Error("Lead n\xE3o encontrado.");
+  const { data: lvl } = await asUser(auth2).rpc("member_level", { _ws: lead.workspace_id, _module: "telegram" });
+  if (Number(lvl) < 2) throw new Error("Voc\xEA n\xE3o tem permiss\xE3o para cobrar.");
+  if (lead.is_blocked || lead.banned) throw new Error("Essa pessoa est\xE1 bloqueada: n\xE3o d\xE1 para mandar a cobran\xE7a.");
+  const amount = Math.round(Number(b.amount) * 100) / 100;
+  if (!(amount >= 1 && amount <= 5e3)) throw new Error("Escolha um valor entre R$ 1,00 e R$ 5.000,00.");
+  const bot = await loadBot(lead.bot_id);
+  if (!bot || bot.mode !== "ativo") throw new Error("Esse rob\xF4 n\xE3o vende pelo Superflow.");
+  const ids = [...new Set((Array.isArray(b.offer_ids) ? b.offer_ids : []).map(String))].slice(0, 12);
+  const all = await offersOf(bot, ["plano", "pack", "upsell", "bump"]);
+  const offers = ids.map((id) => all.find((o) => o.id === id));
+  if (!offers.length || !offers.every(Boolean)) throw new Error("Escolha pelo menos um produto \xE0 venda neste rob\xF4.");
+  const [offer, ...extras] = offers;
+  const said = await createPix(bot, await loadFlow(bot), await botToken(bot), lead.chat_id, lead.id, { first_name: lead.first_name ?? void 0, last_name: lead.last_name ?? void 0 }, {
+    offer,
+    extras,
+    amount,
+    total: amount,
+    exact: true,
+    kind: CUSTOM,
+    intro: String(b.text ?? "").trim().slice(0, 2e3) || void 0
+  });
+  if (/indispon/i.test(said)) throw new Error("Nenhuma gateway ligada para este rob\xF4. Confira em Telegram \u203A Gateways.");
+  return { ok: true, message: said };
+}
+
 // supabase/functions/telegram/webhooks.ts
 var MAX_TRIES = 4;
 var MAX_FAILS = 5;
@@ -2411,6 +2480,7 @@ async function handleAdmin(req) {
   const b = await req.json().catch(() => ({}));
   try {
     if (b.action === "send_message") return json2(await sendToLead(auth2, b));
+    if (b.action === "custom_charge") return json2(await customCharge(auth2, b));
     const ws = ["create_bot", "cx_new_secret", "cx_media"].includes(b.action) ? String(b.workspace_id ?? "") : await ownerOf(b);
     if (!ws) throw new Error("Cadastro n\xE3o encontrado.");
     await canManage(auth2, ws);
@@ -2513,170 +2583,8 @@ async function runBlockForTesters(flowId, nodeId, draft) {
   return { enviados: n };
 }
 
-// supabase/functions/telegram/conexoes.ts
-var CX_KIND = "conexoes";
-function parseCx(param) {
-  const m = /^cx_(1m|3m|6m)_(\d{5,15})$/.exec(param ?? "");
-  return m ? { plan: m[1], tid: Number(m[2]) } : null;
-}
-async function configFor(bot) {
-  const { data } = await db.from("conexoes_config").select("workspace_id,bot_id,plans,gateway_ids").eq("workspace_id", bot.workspace_id).maybeSingle();
-  return data && data.bot_id === bot.id ? data : null;
-}
-async function offerOf(cfg, plan) {
-  const id = cfg.plans?.[plan];
-  if (!id) return null;
-  const { data } = await db.from("offers").select("*").eq("id", id).eq("active", true).maybeSingle();
-  return data;
-}
-async function cxStart(bot, token2, chatId, param) {
-  const cx = parseCx(param);
-  if (!cx) return false;
-  const cfg = await configFor(bot);
-  if (!cfg) return false;
-  const offer = await offerOf(cfg, cx.plan);
-  if (!offer) {
-    await tg(token2, "sendMessage", { chat_id: chatId, text: "Este plano n\xE3o est\xE1 dispon\xEDvel no momento. Volte ao bot de conex\xF5es e escolha outro." });
-    return true;
-  }
-  const text = [
-    `\u{1F48E} <b>${esc(offer.name)}</b>`,
-    `Valor: <b>${brl(Number(offer.price))}</b> \xB7 ${offer.access_days ?? 30} dias de Premium`,
-    `Conta que recebe o Premium: <code>${cx.tid}</code>`,
-    "Toque abaixo para gerar o PIX. Assim que o pagamento for confirmado, o Premium \xE9 liberado no bot de conex\xF5es."
-  ].join("\n\n");
-  await tg(token2, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "\u{1F4B3} Gerar PIX", callback_data: `cx:${cx.plan}:${cx.tid}` }]] } });
-  return true;
-}
-async function cxPay(c, plan, tid) {
-  const cx = parseCx(`cx_${plan}_${tid}`);
-  const cfg = await configFor(c.bot);
-  if (!cx || !cfg) return "Link inv\xE1lido. Volte ao bot de conex\xF5es e tente de novo.";
-  const offer = await offerOf(cfg, cx.plan);
-  if (!offer) return "Plano indispon\xEDvel.";
-  if (!(await candidatesOnly(c.bot.workspace_id, cfg.gateway_ids ?? [])).length) {
-    await tg(c.token, "sendMessage", { chat_id: c.chatId, text: "Pagamento indispon\xEDvel no momento, tente mais tarde." });
-    return "";
-  }
-  return await createPix(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from, { offer, amount: Number(offer.price), kind: CX_KIND, only: cfg.gateway_ids, cxTarget: cx.tid });
-}
-async function cxDeliver(p, token2, chatId) {
-  if (!p.cx_target || !p.offer_id) return false;
-  const { data: o } = await db.from("offers").select("access_days").eq("id", p.offer_id).maybeSingle();
-  const days = Number(o?.access_days ?? 30);
-  const plan = days >= 180 ? "6m" : days >= 90 ? "3m" : "1m";
-  const { data: gw } = await db.from("gateways").select("provider").eq("id", p.gateway_id).maybeSingle();
-  const { data: row } = await db.from("conexoes_grants").upsert({
-    workspace_id: p.workspace_id,
-    telegram_id: p.cx_target,
-    plan,
-    days,
-    payment_id: p.id,
-    amount_cents: Math.round(Number(p.amount) * 100),
-    gateway: gw?.provider ?? null
-  }, { onConflict: "payment_id", ignoreDuplicates: true }).select("id").maybeSingle();
-  if (!row) return false;
-  if (token2 && chatId) await tg(token2, "sendMessage", { chat_id: chatId, parse_mode: "HTML", text: "\u2705 <b>Pagamento confirmado!</b> Seu Premium foi liberado no bot de conex\xF5es." });
-  return true;
-}
-
-// supabase/functions/telegram/promo.ts
-function withVariant(c) {
-  const v = c.variant ? c.message?.variants?.[c.variant - 1] : null;
-  if (!v) return c;
-  const m = c.message;
-  return { ...c, message: { ...m, text: v.text?.trim() ? v.text : m.text, media: v.media?.length ? v.media : m.media } };
-}
-var ENDED = "Essa promo\xE7\xE3o j\xE1 acabou.";
-var comboOf = (c) => {
-  const k = c.message?.combo;
-  return k?.offer_ids?.length && Number(k.price) >= 1 ? k : null;
-};
-var promoOver = (k, now = Date.now()) => !!k.until && !(new Date(k.until).getTime() > now);
-function parsePromo(param) {
-  const m = /^promo_([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/i.exec(param ?? "");
-  return m ? m.slice(1).join("-") : null;
-}
-async function sendCard(token2, chatId, medias, text, button, data) {
-  const media = (medias ?? []).filter((m) => m?.url);
-  const extra = { parse_mode: "HTML", reply_markup: { inline_keyboard: [[paint({ text: button.slice(0, 64), callback_data: data }, "success")]] } };
-  if (media.length === 1 && media[0].type !== "audio" && text.length <= 1024) {
-    await sendMedia(token2, chatId, media, { ...extra, caption: text });
-    return text;
-  }
-  if (media.length) await sendMedia(token2, chatId, media);
-  await tg(token2, "sendMessage", { chat_id: chatId, text, ...extra });
-  return text;
-}
-async function sendPromo(token2, chatId, c, k, firstName) {
-  const text = fill(c.message?.text || "\u{1F525} Oferta especial para voc\xEA, {nome}!", { nome: esc(firstName) });
-  const button = (k.button || "\u{1F525} Quero tudo por {valor}").replace(/\{valor\}/g, brl(Number(k.price)));
-  return await sendCard(token2, chatId, c.message?.media, text, button, `rmk:${c.id}:c`);
-}
-async function campaign(bot, id) {
-  const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message,variant").eq("id", id).eq("bot_id", bot.id).maybeSingle();
-  return data ? withVariant(data) : null;
-}
-async function promoStart(bot, token2, chatId, param, firstName) {
-  const id = parsePromo(param);
-  const c = id ? await campaign(bot, id) : null;
-  const k = c ? comboOf(c) : null;
-  if (!c || !k) return null;
-  if (promoOver(k)) {
-    await tg(token2, "sendMessage", { chat_id: chatId, text: `\u23F0 ${ENDED} Veja o que est\xE1 dispon\xEDvel agora:` });
-    return null;
-  }
-  return await sendPromo(token2, chatId, c, k, firstName);
-}
-async function promoOffers(bot, k) {
-  const { data } = await db.from("offers").select("id,name,description,price,access_days,gateway_id,business_id,role,delivery,tag").eq("workspace_id", bot.workspace_id).eq("active", true).in("id", k.offer_ids);
-  const list = k.offer_ids.map((id) => (data ?? []).find((o) => o.id === id));
-  return list.every(Boolean) ? list : null;
-}
-async function buyPromo(bot, flow, token2, chatId, leadId, from, campaignId) {
-  const c = await campaign(bot, campaignId);
-  const k = c ? comboOf(c) : null;
-  if (!k) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
-  if (promoOver(k)) {
-    await tg(token2, "sendMessage", { chat_id: chatId, text: `\u23F0 ${ENDED} Toque em /start para ver as ofertas de agora.` });
-    return ENDED;
-  }
-  const offers = await promoOffers(bot, k);
-  if (!offers) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
-  const [offer, ...extras] = offers;
-  return await createPix(bot, flow, token2, chatId, leadId, from, { offer, extras, amount: Number(k.price), total: Number(k.price), kind: "remarketing", campaignId });
-}
-
-// supabase/functions/telegram/lastpix.ts
-async function lastPix(bot, leadId) {
-  const { data: p } = await db.from("payments").select("offer_id,extra_offer_ids,amount,created_at").eq("bot_id", bot.id).eq("lead_id", leadId).in("status", ["gerado", "expirado"]).not("kind", "in", "(cobranca_teste,conexoes)").order("created_at", { ascending: false }).limit(1).maybeSingle();
-  if (!p?.offer_id) return null;
-  const ids = [p.offer_id, ...p.extra_offer_ids ?? []];
-  const { data } = await db.from("offers").select("id,name,description,price,access_days,gateway_id,business_id,role,delivery,tag").eq("workspace_id", bot.workspace_id).eq("active", true).in("id", ids);
-  const offers = ids.map((id) => (data ?? []).find((o) => o.id === id));
-  if (!offers.every(Boolean)) return null;
-  const { data: paid } = await db.from("payments").select("id").eq("lead_id", leadId).in("status", ["pago", "teste"]).gte("paid_at", p.created_at).limit(1).maybeSingle();
-  return { offers, amount: Number(p.amount), paid: !!paid };
-}
-var nameOf2 = (l) => l.offers.length > 2 ? `Combo com ${l.offers.length} grupos VIP` : l.offers.map((o) => o.name).join(" + ");
-async function sendLastPix(bot, token2, lead, c) {
-  const last = await lastPix(bot, lead.id);
-  if (!last || last.paid) throw new Error("sem PIX para refazer");
-  const vars2 = { nome: esc(lead.first_name ?? ""), oferta: esc(nameOf2(last)), valor: brl(last.amount) };
-  const button = fill(c.message?.last_pix?.button || "\u2705 Gerar meu PIX de {valor}", { valor: vars2.valor });
-  return await sendCard(token2, lead.chat_id, c.message?.media, fill(c.message?.text || "{nome}, seu PIX de {valor} n\xE3o foi conclu\xEDdo. Quer tentar de novo?", vars2), button, `rmk:${c.id}:p`);
-}
-async function redoPix(bot, flow, token2, chatId, leadId, from, campaignId) {
-  const { data: camp } = await db.from("remarketing_campaigns").select("id").eq("id", campaignId).eq("bot_id", bot.id).maybeSingle();
-  const last = camp ? await lastPix(bot, leadId) : null;
-  if (!last) return "Esse pedido n\xE3o est\xE1 mais dispon\xEDvel. Toque em /start para ver as ofertas.";
-  if (last.paid) return "Seu pagamento j\xE1 foi aprovado \u2705";
-  const [offer, ...extras] = last.offers;
-  return await createPix(bot, flow, token2, chatId, leadId, from, { offer, extras, amount: last.amount, total: last.amount, exact: true, kind: "remarketing", campaignId });
-}
-
 // supabase/functions/telegram/notify.ts
-var CATEGORIA = { inicial: "Plano Normal", downsell: "Plano Downsell", upsell: "Upsell", pack: "Pack avulso", renovacao: "Renova\xE7\xE3o", remarketing: "Remarketing", cobranca_teste: "\u{1F9EA} Cobran\xE7a de teste" };
+var CATEGORIA = { inicial: "Plano Normal", downsell: "Plano Downsell", upsell: "Upsell", pack: "Pack avulso", renovacao: "Renova\xE7\xE3o", remarketing: "Remarketing", personalizada: "Cobran\xE7a personalizada", cobranca_teste: "\u{1F9EA} Cobran\xE7a de teste" };
 var DURACAO = (d) => d == null ? "Vital\xEDcio" : d === 30 ? "Mensal" : d === 365 ? "Anual" : d === 7 ? "Semanal" : `${d} dias`;
 function since(from, to) {
   if (!from) return "\u2014";
@@ -2770,6 +2678,73 @@ async function notifySale(bot, p) {
   if (!chat) return;
   const text = await saleText(bot, p.id);
   if (text) await tg(await botToken(bot), "sendMessage", { chat_id: chat, parse_mode: "HTML", text, link_preview_options: { is_disabled: true } });
+}
+
+// supabase/functions/telegram/conexoes.ts
+var CX_KIND = "conexoes";
+function parseCx(param) {
+  const m = /^cx_(1m|3m|6m)_(\d{5,15})$/.exec(param ?? "");
+  return m ? { plan: m[1], tid: Number(m[2]) } : null;
+}
+async function configFor(bot) {
+  const { data } = await db.from("conexoes_config").select("workspace_id,bot_id,plans,gateway_ids").eq("workspace_id", bot.workspace_id).maybeSingle();
+  return data && data.bot_id === bot.id ? data : null;
+}
+async function offerOf(cfg, plan) {
+  const id = cfg.plans?.[plan];
+  if (!id) return null;
+  const { data } = await db.from("offers").select("*").eq("id", id).eq("active", true).maybeSingle();
+  return data;
+}
+async function cxStart(bot, token2, chatId, param) {
+  const cx = parseCx(param);
+  if (!cx) return false;
+  const cfg = await configFor(bot);
+  if (!cfg) return false;
+  const offer = await offerOf(cfg, cx.plan);
+  if (!offer) {
+    await tg(token2, "sendMessage", { chat_id: chatId, text: "Este plano n\xE3o est\xE1 dispon\xEDvel no momento. Volte ao bot de conex\xF5es e escolha outro." });
+    return true;
+  }
+  const text = [
+    `\u{1F48E} <b>${esc(offer.name)}</b>`,
+    `Valor: <b>${brl(Number(offer.price))}</b> \xB7 ${offer.access_days ?? 30} dias de Premium`,
+    `Conta que recebe o Premium: <code>${cx.tid}</code>`,
+    "Toque abaixo para gerar o PIX. Assim que o pagamento for confirmado, o Premium \xE9 liberado no bot de conex\xF5es."
+  ].join("\n\n");
+  await tg(token2, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "\u{1F4B3} Gerar PIX", callback_data: `cx:${cx.plan}:${cx.tid}` }]] } });
+  return true;
+}
+async function cxPay(c, plan, tid) {
+  const cx = parseCx(`cx_${plan}_${tid}`);
+  const cfg = await configFor(c.bot);
+  if (!cx || !cfg) return "Link inv\xE1lido. Volte ao bot de conex\xF5es e tente de novo.";
+  const offer = await offerOf(cfg, cx.plan);
+  if (!offer) return "Plano indispon\xEDvel.";
+  if (!(await candidatesOnly(c.bot.workspace_id, cfg.gateway_ids ?? [])).length) {
+    await tg(c.token, "sendMessage", { chat_id: c.chatId, text: "Pagamento indispon\xEDvel no momento, tente mais tarde." });
+    return "";
+  }
+  return await createPix(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from, { offer, amount: Number(offer.price), kind: CX_KIND, only: cfg.gateway_ids, cxTarget: cx.tid });
+}
+async function cxDeliver(p, token2, chatId) {
+  if (!p.cx_target || !p.offer_id) return false;
+  const { data: o } = await db.from("offers").select("access_days").eq("id", p.offer_id).maybeSingle();
+  const days = Number(o?.access_days ?? 30);
+  const plan = days >= 180 ? "6m" : days >= 90 ? "3m" : "1m";
+  const { data: gw } = await db.from("gateways").select("provider").eq("id", p.gateway_id).maybeSingle();
+  const { data: row } = await db.from("conexoes_grants").upsert({
+    workspace_id: p.workspace_id,
+    telegram_id: p.cx_target,
+    plan,
+    days,
+    payment_id: p.id,
+    amount_cents: Math.round(Number(p.amount) * 100),
+    gateway: gw?.provider ?? null
+  }, { onConflict: "payment_id", ignoreDuplicates: true }).select("id").maybeSingle();
+  if (!row) return false;
+  if (token2 && chatId) await tg(token2, "sendMessage", { chat_id: chatId, parse_mode: "HTML", text: "\u2705 <b>Pagamento confirmado!</b> Seu Premium foi liberado no bot de conex\xF5es." });
+  return true;
 }
 
 // supabase/functions/telegram/deliver.ts
@@ -2870,12 +2845,192 @@ async function confirmAndDeliver(p, opts) {
   if (bot) await sendInvites(await botToken(bot), p, g, await loadFlow(bot));
   const board = (bot ? (await loadFlow(bot))?.settings : void 0)?.engine === "quadro";
   if (!g.already && !board) await scheduleUpsell(p).catch((e) => console.error("upsell", e.message));
+  if (!g.already && bot) await settleTwins(bot, p).catch((e) => console.error("segundo c\xF3digo pago", e.message));
   if (!g.already) await boardPaid(p).catch((e) => console.error("quadro pago", e.message));
   if (p.is_test) return g.already ? "ja_liberado" : "liberado";
   if (!g.already && bot && p.kind !== "cobranca_teste") await track("paid", { bot, leadId: p.lead_id, payment: p });
   if (!g.already && bot) await notifySale(bot, p).catch((e) => console.error("aviso de venda", e.message));
   if (!g.already && p.campaign_id && p.lead_id) await db.from("remarketing_sends").update({ status: "convertido" }).eq("campaign_id", p.campaign_id).eq("lead_id", p.lead_id);
   return g.already ? "ja_liberado" : "liberado";
+}
+
+// supabase/functions/telegram/rescue.ts
+var MIN = 6e4;
+var ago = (min) => new Date(Date.now() - min * MIN).toISOString();
+var PAID2 = ["pago", "teste"];
+var RESCUE_TEXT = "Oi, {nome}! N\xE3o conseguiu pagar o PIX? \u{1F615}\n\n\xC0s vezes o banco recusa ou o c\xF3digo d\xE1 erro. Toque no bot\xE3o e receba um c\xF3digo novo, por outro banco, no mesmo valor: <b>{valor}</b> \u{1F447}\n\n<i>Se voc\xEA j\xE1 pagou, pode ignorar esta mensagem.</i>";
+async function stillOpen(p) {
+  const { data } = await db.from("payments").select("id,status,created_at,paid_at,rescue_sent_at").eq("lead_id", p.lead_id).neq("id", p.id).gte("created_at", ago(12 * 60));
+  return !(data ?? []).some((x) => x.created_at > p.created_at || x.paid_at && x.paid_at > p.created_at || x.rescue_sent_at);
+}
+async function offerOne(bot, flow, token2, p) {
+  const { data: lead } = await db.from("bot_leads").select("id,chat_id,first_name,is_blocked,banned,paused").eq("id", p.lead_id).maybeSingle();
+  if (!lead || lead.is_blocked || lead.banned || lead.paused || !await stillOpen(p)) return false;
+  if (await confirmAndDeliver(p, { resend: false }).catch(() => "aguardando") !== "aguardando") return false;
+  const { data: mine } = await db.from("payments").update({ rescue_sent_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", p.id).eq("status", "gerado").is("rescue_sent_at", null).select("id");
+  if (!mine?.length) return false;
+  const text = fill(bot.gw_rescue_text || RESCUE_TEXT, { nome: esc(lead.first_name ?? ""), valor: brl(Number(p.amount)) });
+  const reply_markup = { inline_keyboard: [[{ text: "\u{1F504} Gerar novo c\xF3digo PIX", callback_data: `gwr:${p.id}` }]] };
+  await tg(token2, "sendMessage", { chat_id: lead.chat_id, parse_mode: "HTML", text, reply_markup });
+  await logMessage(bot.workspace_id, lead.id, "out", text, "pix", { reply_markup });
+  return true;
+}
+async function runRescue() {
+  const { data: bots } = await db.from("bots").select("*").eq("mode", "ativo").eq("gw_rescue", true).not("backup_gateway_id", "is", null);
+  let n = 0;
+  for (const bot of bots ?? []) {
+    const { data } = await db.from("payments").select("*").eq("bot_id", bot.id).eq("status", "gerado").is("rescue_of", null).is("rescue_sent_at", null).not("is_test", "is", true).not("kind", "in", "(cobranca_teste,conexoes)").not("lead_id", "is", null).not("offer_id", "is", null).lte("created_at", ago(10)).gte("created_at", ago(20)).order("created_at").limit(20);
+    if (!data?.length) continue;
+    const flow = await loadFlow(bot);
+    if ((await selectedForBot(bot, flow)).length < 2) continue;
+    const token2 = await botToken(bot);
+    for (const p of data) {
+      try {
+        if (await offerOne(bot, flow, token2, p)) n++;
+      } catch (e) {
+        console.error("segundo c\xF3digo", e.message);
+      }
+    }
+  }
+  return n;
+}
+async function followBoard(oldId, p) {
+  const { data: rows } = await db.from("tg_board_runs").select("*").eq("payment_id", oldId).in("status", ["aguardando", "agendado"]);
+  const paid = (rows ?? []).find((r) => r.handle === "paid" && r.status === "aguardando");
+  if (paid) {
+    const { id: _i, created_at: _c, ...rest } = paid;
+    await db.from("tg_board_runs").insert({ ...rest, payment_id: p.id });
+  }
+  await db.from("tg_board_runs").update({ payment_id: p.id, due_at: new Date(Date.now() + 30 * MIN).toISOString() }).eq("payment_id", oldId).eq("handle", "unpaid").eq("status", "agendado");
+}
+async function rescuePix(bot, flow, token2, chatId, leadId, from, paymentId) {
+  const { data: p } = await db.from("payments").select("*").eq("id", paymentId).eq("bot_id", bot.id).eq("lead_id", leadId).maybeSingle();
+  if (!p) return "Pedido n\xE3o encontrado.";
+  const r = PAID2.includes(p.status) ? "ja_liberado" : await confirmAndDeliver(p, { resend: false }).catch(() => "aguardando");
+  if (r !== "aguardando") return "Seu pagamento j\xE1 foi aprovado \u2705";
+  const { data: twin } = await db.from("payments").select("id").eq("rescue_of", p.id).in("status", PAID2).limit(1).maybeSingle();
+  if (twin) return "Seu pagamento j\xE1 foi aprovado \u2705";
+  const ids = [p.offer_id, ...p.extra_offer_ids ?? []];
+  const { data: found } = await db.from("offers").select("id,name,description,price,access_days,gateway_id,business_id,role,delivery,tag").eq("workspace_id", bot.workspace_id).eq("active", true).in("id", ids);
+  const offers = ids.map((id) => (found ?? []).find((o) => o.id === id));
+  if (Date.parse(p.created_at) < Date.now() - 1440 * MIN || !offers.every(Boolean)) return "Esse pedido venceu. Toque em /start para ver as ofertas.";
+  const [offer, ...extras] = offers;
+  return await createPix(bot, flow, token2, chatId, leadId, from, {
+    offer,
+    extras,
+    amount: Number(p.amount),
+    total: Number(p.amount),
+    exact: true,
+    kind: p.kind,
+    stepId: p.step_id,
+    campaignId: p.campaign_id,
+    avoid: p.gateway_id,
+    rescueOf: p.id,
+    onCreated: (n) => followBoard(p.id, n)
+  });
+}
+async function settleTwins(bot, p) {
+  const root = p.rescue_of ?? p.id;
+  const { data } = await db.from("payments").select("id,status,amount").or(`id.eq.${root},rescue_of.eq.${root}`).neq("id", p.id);
+  if (!data?.length) return;
+  await db.from("tg_board_runs").update({ status: "cancelado" }).in("payment_id", data.map((x) => x.id)).in("status", ["aguardando", "agendado"]);
+  const twice = data.find((x) => x.status === "pago");
+  if (twice) await alert(bot, "Cliente pagou os dois c\xF3digos do mesmo pedido: devolva um deles", `${brl(Number(p.amount))} \xB7 ${p.id} e ${twice.id}`);
+}
+
+// supabase/functions/telegram/promo.ts
+function withVariant(c) {
+  const v = c.variant ? c.message?.variants?.[c.variant - 1] : null;
+  if (!v) return c;
+  const m = c.message;
+  return { ...c, message: { ...m, text: v.text?.trim() ? v.text : m.text, media: v.media?.length ? v.media : m.media } };
+}
+var ENDED = "Essa promo\xE7\xE3o j\xE1 acabou.";
+var comboOf = (c) => {
+  const k = c.message?.combo;
+  return k?.offer_ids?.length && Number(k.price) >= 1 ? k : null;
+};
+var promoOver = (k, now = Date.now()) => !!k.until && !(new Date(k.until).getTime() > now);
+function parsePromo(param) {
+  const m = /^promo_([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/i.exec(param ?? "");
+  return m ? m.slice(1).join("-") : null;
+}
+async function sendCard(token2, chatId, medias, text, button, data) {
+  const media = (medias ?? []).filter((m) => m?.url);
+  const extra = { parse_mode: "HTML", reply_markup: { inline_keyboard: [[paint({ text: button.slice(0, 64), callback_data: data }, "success")]] } };
+  if (media.length === 1 && media[0].type !== "audio" && text.length <= 1024) {
+    await sendMedia(token2, chatId, media, { ...extra, caption: text });
+    return text;
+  }
+  if (media.length) await sendMedia(token2, chatId, media);
+  await tg(token2, "sendMessage", { chat_id: chatId, text, ...extra });
+  return text;
+}
+async function sendPromo(token2, chatId, c, k, firstName) {
+  const text = fill(c.message?.text || "\u{1F525} Oferta especial para voc\xEA, {nome}!", { nome: esc(firstName) });
+  const button = (k.button || "\u{1F525} Quero tudo por {valor}").replace(/\{valor\}/g, brl(Number(k.price)));
+  return await sendCard(token2, chatId, c.message?.media, text, button, `rmk:${c.id}:c`);
+}
+async function campaign(bot, id) {
+  const { data } = await db.from("remarketing_campaigns").select("id,bot_id,message,variant").eq("id", id).eq("bot_id", bot.id).maybeSingle();
+  return data ? withVariant(data) : null;
+}
+async function promoStart(bot, token2, chatId, param, firstName) {
+  const id = parsePromo(param);
+  const c = id ? await campaign(bot, id) : null;
+  const k = c ? comboOf(c) : null;
+  if (!c || !k) return null;
+  if (promoOver(k)) {
+    await tg(token2, "sendMessage", { chat_id: chatId, text: `\u23F0 ${ENDED} Veja o que est\xE1 dispon\xEDvel agora:` });
+    return null;
+  }
+  return await sendPromo(token2, chatId, c, k, firstName);
+}
+async function promoOffers(bot, k) {
+  const { data } = await db.from("offers").select("id,name,description,price,access_days,gateway_id,business_id,role,delivery,tag").eq("workspace_id", bot.workspace_id).eq("active", true).in("id", k.offer_ids);
+  const list = k.offer_ids.map((id) => (data ?? []).find((o) => o.id === id));
+  return list.every(Boolean) ? list : null;
+}
+async function buyPromo(bot, flow, token2, chatId, leadId, from, campaignId) {
+  const c = await campaign(bot, campaignId);
+  const k = c ? comboOf(c) : null;
+  if (!k) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
+  if (promoOver(k)) {
+    await tg(token2, "sendMessage", { chat_id: chatId, text: `\u23F0 ${ENDED} Toque em /start para ver as ofertas de agora.` });
+    return ENDED;
+  }
+  const offers = await promoOffers(bot, k);
+  if (!offers) return "Essa oferta n\xE3o est\xE1 mais dispon\xEDvel.";
+  const [offer, ...extras] = offers;
+  return await createPix(bot, flow, token2, chatId, leadId, from, { offer, extras, amount: Number(k.price), total: Number(k.price), kind: "remarketing", campaignId });
+}
+
+// supabase/functions/telegram/lastpix.ts
+async function lastPix(bot, leadId) {
+  const { data: p } = await db.from("payments").select("offer_id,extra_offer_ids,amount,created_at").eq("bot_id", bot.id).eq("lead_id", leadId).in("status", ["gerado", "expirado"]).not("kind", "in", "(cobranca_teste,conexoes)").order("created_at", { ascending: false }).limit(1).maybeSingle();
+  if (!p?.offer_id) return null;
+  const ids = [p.offer_id, ...p.extra_offer_ids ?? []];
+  const { data } = await db.from("offers").select("id,name,description,price,access_days,gateway_id,business_id,role,delivery,tag").eq("workspace_id", bot.workspace_id).eq("active", true).in("id", ids);
+  const offers = ids.map((id) => (data ?? []).find((o) => o.id === id));
+  if (!offers.every(Boolean)) return null;
+  const { data: paid } = await db.from("payments").select("id").eq("lead_id", leadId).in("status", ["pago", "teste"]).gte("paid_at", p.created_at).limit(1).maybeSingle();
+  return { offers, amount: Number(p.amount), paid: !!paid };
+}
+var nameOf2 = (l) => l.offers.length > 2 ? `Combo com ${l.offers.length} grupos VIP` : l.offers.map((o) => o.name).join(" + ");
+async function sendLastPix(bot, token2, lead, c) {
+  const last = await lastPix(bot, lead.id);
+  if (!last || last.paid) throw new Error("sem PIX para refazer");
+  const vars2 = { nome: esc(lead.first_name ?? ""), oferta: esc(nameOf2(last)), valor: brl(last.amount) };
+  const button = fill(c.message?.last_pix?.button || "\u2705 Gerar meu PIX de {valor}", { valor: vars2.valor });
+  return await sendCard(token2, lead.chat_id, c.message?.media, fill(c.message?.text || "{nome}, seu PIX de {valor} n\xE3o foi conclu\xEDdo. Quer tentar de novo?", vars2), button, `rmk:${c.id}:p`);
+}
+async function redoPix(bot, flow, token2, chatId, leadId, from, campaignId) {
+  const { data: camp } = await db.from("remarketing_campaigns").select("id").eq("id", campaignId).eq("bot_id", bot.id).maybeSingle();
+  const last = camp ? await lastPix(bot, leadId) : null;
+  if (!last) return "Esse pedido n\xE3o est\xE1 mais dispon\xEDvel. Toque em /start para ver as ofertas.";
+  if (last.paid) return "Seu pagamento j\xE1 foi aprovado \u2705";
+  const [offer, ...extras] = last.offers;
+  return await createPix(bot, flow, token2, chatId, leadId, from, { offer, extras, amount: last.amount, total: last.amount, exact: true, kind: "remarketing", campaignId });
 }
 
 // supabase/functions/telegram/menu.ts
@@ -3244,6 +3399,7 @@ async function route(c, kind2, a, b, d = "") {
   if (kind2 === "rmk" && a && b === "c") return await buyPromo(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from ?? {}, a);
   if (kind2 === "rmk" && a && b === "p") return await redoPix(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from ?? {}, a);
   if (kind2 === "rmk" && a) return await onRemarketing(c, a, Number(b));
+  if (kind2 === "gwr" && a) return await rescuePix(c.bot, c.flow, c.token, c.chatId, c.leadId, c.cq.from ?? {}, a);
   if (kind2 === "check" && a) return await onCheck(c, a);
   if (kind2 === "cx" && a && b) return await cxPay(c, a, b);
   if (kind2 === "prev" && a) {
@@ -3595,17 +3751,17 @@ async function runGroupPosts() {
 }
 
 // supabase/functions/telegram/reconcile.ts
-var MIN = 6e4;
+var MIN2 = 6e4;
 var AGES = /* @__PURE__ */ new Set([5, 15, 30, 60, 180, 720, 1380]);
 async function reconcilePix() {
   const now = Date.now(), end = now + 2e4;
   const out2 = { conferidos: 0, recuperados: 0, falhas: 0 };
-  const { data, error } = await db.from("payments").select("*").eq("status", "gerado").not("external_id", "is", null).not("is_test", "is", true).gte("created_at", new Date(now - 24 * 60 * MIN).toISOString()).lte("created_at", new Date(now - 4 * MIN).toISOString()).order("created_at", { ascending: false }).limit(500);
+  const { data, error } = await db.from("payments").select("*").eq("status", "gerado").not("external_id", "is", null).not("is_test", "is", true).gte("created_at", new Date(now - 24 * 60 * MIN2).toISOString()).lte("created_at", new Date(now - 4 * MIN2).toISOString()).order("created_at", { ascending: false }).limit(500);
   if (error) {
     console.error("confer\xEAncia de pix", error.message);
     return out2;
   }
-  const list = (data ?? []).filter((p) => AGES.has(Math.floor((now - Date.parse(p.created_at)) / MIN)));
+  const list = (data ?? []).filter((p) => AGES.has(Math.floor((now - Date.parse(p.created_at)) / MIN2)));
   for (let i = 0; i < list.length && Date.now() < end; i += 5) {
     await Promise.all(list.slice(i, i + 5).map(async (p) => {
       try {
@@ -3620,6 +3776,57 @@ async function reconcilePix() {
     }));
   }
   return out2;
+}
+
+// supabase/functions/telegram/gwauto.ts
+var H = 36e5;
+var iso = (ms) => new Date(ms).toISOString();
+async function change(bot, values, to, note) {
+  let q = db.from("bots").update({ ...values, gw_since: iso(Date.now()) }).eq("id", bot.id).eq("gw_mode", bot.gw_mode ?? "auto");
+  q = bot.gw_until ? q.eq("gw_until", bot.gw_until) : q.is("gw_until", null);
+  const { data } = await q.select("id");
+  if (!data?.length) return false;
+  await db.from("gateway_switches").insert({ workspace_id: bot.workspace_id, bot_id: bot.id, to_gateway_id: to, note });
+  await alert(bot, "Gateway trocada", note);
+  return true;
+}
+async function whyBad(bot, g) {
+  const now = Date.now();
+  if ((g.fail_count ?? 0) >= 3 && g.last_error_at && now - Date.parse(g.last_error_at) < 10 * 6e4) return `${g.fail_count} erros seguidos ao gerar o PIX`;
+  const since2 = bot.gw_since ? Date.parse(bot.gw_since) : 0;
+  if (now - since2 < HOLD_H * H) return null;
+  const { data, error } = await db.from("payments").select("lead_id,status,bot_leads!inner(is_test)").eq("bot_id", bot.id).eq("gateway_id", g.id).not("is_test", "is", true).neq("kind", "cobranca_teste").not("bot_leads.is_test", "is", true).gte("created_at", iso(Math.max(since2, now - 24 * H))).lte("created_at", iso(now - MIN_AGE_MIN * 6e4)).order("created_at", { ascending: false }).limit(60);
+  if (error) {
+    console.error("aprova\xE7\xE3o", error.message);
+    return null;
+  }
+  return badApproval(byPerson((data ?? []).map((p) => ({ lead_id: p.lead_id, paid: p.status === "pago" }))));
+}
+async function step(bot) {
+  const now = Date.now(), flow = await loadFlow(bot);
+  const list = await selectedForBot(bot, flow);
+  if (bot.gw_until && Date.parse(bot.gw_until) <= now) {
+    const back = list.find((g) => g.id === principalOf(bot, flow));
+    return await change(bot, { gw_mode: "auto", gw_until: null }, back?.id ?? null, `Voltou para a ${back?.name ?? "principal"}, como combinado.`);
+  }
+  if ((bot.gw_mode ?? "auto") !== "auto" || list.length < 2) return false;
+  const [cur, other] = list;
+  const why = await whyBad(bot, cur);
+  if (!why || (other.fail_count ?? 0) >= 3 && Date.now() - Date.parse(other.last_error_at ?? "0") < 10 * 6e4) return false;
+  const until = onBackup(bot) ? null : iso(now + BACK_H * H);
+  return await change(bot, { gw_until: until }, other.id, `Saiu da ${cur.name} e foi para a ${other.name}: ${why}.`);
+}
+async function runGatewayAuto() {
+  const { data } = await db.from("bots").select("*").eq("mode", "ativo").not("backup_gateway_id", "is", null);
+  let n = 0;
+  for (const bot of data ?? []) {
+    try {
+      if (await step(bot)) n++;
+    } catch (e) {
+      console.error("troca de gateway", e.message);
+    }
+  }
+  return n;
 }
 
 // supabase/functions/telegram/cron.ts
@@ -3647,8 +3854,8 @@ async function ctxOf(botId) {
   ctxCache.set(botId, ctx && ctx.token ? ctx : null);
   return ctxCache.get(botId) ?? null;
 }
-var dmy = (iso) => new Date(iso).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
-var daysLeft = (iso) => Math.max(0, Math.ceil((new Date(iso).getTime() - Date.now()) / DAY));
+var dmy = (iso2) => new Date(iso2).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+var daysLeft = (iso2) => Math.max(0, Math.ceil((new Date(iso2).getTime() - Date.now()) / DAY));
 async function leadOf2(id) {
   const { data } = await db.from("bot_leads").select("id,workspace_id,first_name,chat_id,telegram_user_id,is_blocked").eq("id", id).maybeSingle();
   return data;
@@ -3742,7 +3949,7 @@ async function handleCron(req) {
   if (!secret || !sameText(req.headers.get("x-cron-secret") ?? "", String(secret))) return new Response("n\xE3o autorizado", { status: 401 });
   ctxCache.clear();
   const tenth = (/* @__PURE__ */ new Date()).getUTCMinutes() % 10 === 0 || req.headers.get("x-cron-all") === "1";
-  const out2 = { pix_conferidos: await reconcilePix(), etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
+  const out2 = { pix_conferidos: await reconcilePix(), gateways_trocadas: await runGatewayAuto(), segundo_codigo: await runRescue(), etapas: await runQueue(), posts: await runGroupPosts(), webhooks: await runWebhooks(), apagadas: await runDeletes(), quadro: await runBoardQueue(), cache: await runMediaCache(), remarketing: await runCampaigns(), ...tenth ? { avisos: await notices(), removidos: await expire(), pix_expirados: await stalePix(), resumo_dia: await dailySummary() } : {} };
   return new Response(JSON.stringify(out2), { headers: { "Content-Type": "application/json" } });
 }
 
