@@ -3447,6 +3447,24 @@ async function dailySummary(now = /* @__PURE__ */ new Date()) {
   return sent;
 }
 
+// supabase/functions/telegram/reply.ts
+var wait = (ms) => new Promise((r) => setTimeout(r, ms));
+async function sendReply(token2, lead, replies) {
+  const r = replies[lead.id], msgs = (r?.msgs ?? []).filter((t) => t?.trim());
+  if (!msgs.length) throw new Error("sem resposta escrita para esta pessoa");
+  for (const [i, text] of msgs.entries()) {
+    const last = i === msgs.length - 1;
+    const kb = last && r.button ? { reply_markup: { inline_keyboard: [[{ text: r.button.text.slice(0, 64), callback_data: r.button.data }]] } } : {};
+    await tg(token2, "sendMessage", { chat_id: lead.chat_id, text, parse_mode: "HTML", ...kb });
+    if (last) break;
+    await logMessage(lead.workspace_id, lead.id, "out", text, "painel", void 0, /* @__PURE__ */ new Date()).catch(() => void 0);
+    await tg(token2, "sendChatAction", { chat_id: lead.chat_id, action: "typing" }).catch(() => {
+    });
+    await wait(2500);
+  }
+  return msgs[msgs.length - 1];
+}
+
 // supabase/functions/telegram/remarketing.ts
 var BATCH = 150;
 var pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3458,6 +3476,7 @@ async function startDue() {
 }
 async function sendOne(c, ctx, lead) {
   const m = c.message ?? {};
+  if (m.replies) return await sendReply(ctx.token, lead, m.replies);
   const combo = comboOf(c);
   if (combo) return await sendPromo(ctx.token, lead.chat_id, c, combo, lead.first_name ?? "");
   if (m.access) return await sendAccess(ctx.token, lead, c);
@@ -3480,7 +3499,7 @@ async function deliverOne(c, ctx, leadId) {
     else {
       const text = await sendOne(c, ctx, lead);
       status2 = "enviado";
-      await logMessage(lead.workspace_id, lead.id, "out", text, "remarketing").catch(() => void 0);
+      await logMessage(lead.workspace_id, lead.id, "out", text, c.message?.replies ? "painel" : "remarketing").catch(() => void 0);
     }
   } catch (e) {
     if (SLOW.test(e.message)) return null;
